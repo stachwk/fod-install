@@ -8,6 +8,8 @@ info() { printf 'INFO: %s\n' "$*"; }
 usage() {
   cat <<'HELP'
 Usage:
+  fod.install init pg [--target DIR] [--pg-container NAME] [--network NAME]
+      [--pg-database NAME] [--pg-user USER] [--dry-run]
   fod.install install pg [--target DIR] [--pg-container NAME] [--network NAME]
       [--pg-database NAME] [--pg-user USER] [--dry-run | --apply [--start [--repair-permissions]]]
   fod.install install client [--mode docker|native] [--version X.Y.Z]
@@ -20,7 +22,8 @@ Usage:
   fod.install status [--target DIR] [--mount-dir DIR]
       Reports service, container, and mount state without making changes.
 
-Without --apply, the command prints a plan. Bare install means install client.
+init pg initializes an empty managed database immediately. Use --dry-run to check only.
+Install and uninstall print a plan without --apply. Bare install means install client.
 install pg creates a new PostgreSQL 18.7 server (32 KiB) in /opt/fod-pg.
 --apply creates the container. Add --start to start it. This command does not initialize an FOD schema.
 --repair-permissions retries a stopped, failed first start with empty PostgreSQL directories only.
@@ -61,7 +64,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 SYSTEMD_DIR="${FOD_INSTALL_SYSTEMD_DIR:-/etc/systemd/system}"
 LOCK_FILE="${FOD_INSTALL_LOCK_FILE:-/run/lock/fod.install.lock}"
 DRY_RUN=0
-case "${1:-}" in install|uninstall|status) ACTION=$1; shift ;; esac
+case "${1:-}" in install|uninstall|status|init) ACTION=$1; shift ;; esac
+if [[ "$ACTION" == init && "${1:-}" != pg ]]; then fail "Usage: fod.install init pg [--dry-run]"; fi
 component=client
 STOP=0
 if [[ "$ACTION" != status ]]; then
@@ -71,7 +75,12 @@ if [[ "$ACTION" != status ]]; then
   esac
 fi
 while (($#)); do
-  if [[ "$component" == pg && "$ACTION" == uninstall ]]; then
+  if [[ "$ACTION" == init ]]; then
+    case "$1" in
+      --target|--pg-container|--network|--pg-database|--pg-user|--dry-run|--help|-h) ;;
+      *) fail "Option unavailable for init pg: $1" ;;
+    esac
+  elif [[ "$component" == pg && "$ACTION" == uninstall ]]; then
     case "$1" in
       --target|--pg-container|--apply|--dry-run|--help|-h) ;;
       *) fail "Option unavailable for uninstall pg: $1" ;;
@@ -127,6 +136,68 @@ if [[ "$component" == client && "$ACTION" == install ]]; then
   [[ "$TARGET" =~ ^/[a-zA-Z0-9._/-]+$ && "$MOUNT" =~ ^/[a-zA-Z0-9._/-]+$ ]] ||
     fail "Unsupported characters in target or mount path"
 fi
+case "$VERSION" in
+  3.5.28)
+    IMAGE_DIGEST=sha256:328fafa639fbf23e887722ebce85fc9941ea2910cf969ae46b00fbd6a4c94f59
+    MANIFEST_SHA=c5e3276e7a44b57819475121e228fa9c3aa32d5dda8b9382adb1394016fc605f ;;
+  3.5.27)
+    IMAGE_DIGEST=sha256:e450210a91a314b0d251481f004b5d9983a98d02732d816f8996876c62017b59
+    MANIFEST_SHA=5e4464d5ec9ba504262d7315091b0d31213b4856e3ee24366f8f0b665eb73f8d ;;
+  *) fail "No published, pinned FOD image for $VERSION" ;;
+esac
+IMAGE_TAG="ghcr.io/stachwk/fod-client:${VERSION}"
+
+# Zapytania tylko do sprawdzonego kontenera i bazy zapisanej przez install pg.
+pg_schema_query() {
+  docker exec -e FOD_SQL="$1" "$pg_id" sh -c '
+    PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=5 PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=10000" \
+      /opt/postgresql-custom/bin/psql -Xw -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -Atqc "$FOD_SQL"
+  '
+}
+
+init_pg_schema() {
+  local state secret="$TARGET/schema-admin.password" image="ghcr.io/stachwk/fod-client@$IMAGE_DIGEST"
+  [[ "$(docker inspect -f '{{.State.Health.Status}}' "$pg_id")" == healthy ]] ||
+    fail "PostgreSQL is not healthy yet. Check docker logs $PG_CONTAINER"
+  [[ "$(pg_schema_query 'SHOW block_size')" == 32768 ]] || fail "Expected PostgreSQL block_size=32768"
+  # Odrzuc schemat czesciowy, obce obiekty i bazy systemowe. Nie wykonuj migracji.
+  state="$(pg_schema_query "SELECT CASE
+    WHEN pg_is_in_recovery() OR current_database() IN ('postgres','template0','template1') THEN 'UNSAFE'
+    WHEN to_regnamespace('fod') IS NOT NULL THEN 'EXISTING'
+    WHEN EXISTS (SELECT FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('public','information_schema'))
+      OR EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace)
+      OR EXISTS (SELECT FROM pg_proc WHERE pronamespace='public'::regnamespace)
+      OR EXISTS (SELECT FROM pg_type WHERE typnamespace='public'::regnamespace)
+      OR EXISTS (SELECT FROM pg_largeobject_metadata)
+      OR EXISTS (SELECT FROM pg_extension WHERE extname <> 'plpgsql')
+    THEN 'NONEMPTY' ELSE 'EMPTY' END")" || fail "Cannot inspect PostgreSQL database"
+  local check="SELECT schema_number::text || '|' || upgrade_in_progress::text FROM fod.schema_version ORDER BY applied_at DESC LIMIT 1"
+  if [[ "$state" == EXISTING ]]; then
+    [[ "$(pg_schema_query "$check")" == '44|false' ]] || fail "Existing FOD schema requires inspection. No changes made"
+    info "FOD schema 44 already present. No changes made."
+    return 0
+  fi
+  [[ "$state" == EMPTY ]] || fail "Refusing init: database is not empty or not suitable for initialization ($state)"
+  [[ ! -e "$secret" && ! -L "$secret" ]] || fail "Existing $secret requires manual review after a previous attempt"
+  if (( DRY_RUN )); then info "DRY RUN: empty database, would run mkfs.fod init (block size 32768)"; return 0; fi
+  docker pull "$image" >/dev/null || fail "Cannot pull pinned FOD client image"
+  # Zapisz sekret przed inicjalizacja. Nigdy nie nadpisuj go po bledzie.
+  (umask 077; set -C; openssl rand -hex 32 > "$secret") || fail "Cannot create $secret"
+  grep -Eq '^[0-9a-f]{64}$' "$secret" || fail "Invalid generated secret"
+  # Przekaz hasla przez stdin. Kontener wspoldzieli siec konkretnego serwera,
+  # wiec adres 127.0.0.1 nie zalezy od aliasow w sieci Docker.
+  { sed -n 's/^POSTGRES_PASSWORD=//p' "$TARGET/.env" && cat "$secret"; } |
+    docker run --rm -i --network "container:$pg_id" --entrypoint /bin/sh "$image" -cu '
+      IFS= read -r FOD_PG_PASSWORD && IFS= read -r admin || exit 1
+      export FOD_PG_PASSWORD FOD_CONFIG=/tmp/fod-init.ini
+      umask 077
+      printf "[database]\\nhost = 127.0.0.1\\nport = 5432\\ndbname = %s\\nuser = %s\\n\\n[fod]\\nenv_first_than_ini = true\\nrole = auto\\npg_endpoint_routing_enabled = false\\n" "$1" "$2" > "$FOD_CONFIG" || exit 1
+      exec mkfs.fod init --block-size 32768 --schema-admin-password "$admin"
+    ' init "$PG_DATABASE" "$PG_USER" || fail "mkfs.fod failed. Preserved $secret. Inspect the database before retrying"
+  [[ "$(pg_schema_query "$check")" == '44|false' ]] || fail "Cannot confirm FOD schema 44. Preserved $secret"
+  info "INIT: PASS schema=44 block_size=32768. Back up $secret securely."
+}
+
 if [[ "$component" == pg ]]; then
   (( ! REPAIR_PG || (APPLY && START) )) || fail "--repair-permissions requires --apply --start"
   (( ! START || APPLY )) || fail "--start requires --apply"
@@ -157,8 +228,14 @@ if [[ "$component" == pg ]]; then
     info "UNINSTALL: PASS (PostgreSQL)"
     exit 0
   fi
-  info "PLAN: PostgreSQL 18.7 (32 KiB) target=$TARGET container=$PG_CONTAINER network=$NETWORK database=$PG_DATABASE user=$PG_USER"
-  info "Creates a new PostgreSQL server without an FOD schema. Use --apply --start to resume a matching container in created state. Existing volumes are never attached."
+  if [[ "$ACTION" == init ]]; then
+    info "INIT: container=$PG_CONTAINER database=$PG_DATABASE schema=fod"
+    (( EUID == 0 )) || fail "init pg requires root"
+    if (( ! DRY_RUN )); then APPLY=1; fi
+  else
+    info "PLAN: PostgreSQL 18.7 (32 KiB) target=$TARGET container=$PG_CONTAINER network=$NETWORK database=$PG_DATABASE user=$PG_USER"
+    info "Creates a new PostgreSQL server without an FOD schema. Use --apply --start to resume a matching container in created state. Existing volumes are never attached."
+  fi
   if (( APPLY )); then
     (( EUID == 0 )) || fail "--apply requires root"
     exec 8>"$LOCK_FILE" || fail "Cannot open installer lock"
@@ -187,7 +264,7 @@ if [[ "$component" == pg ]]; then
     docker exec "$pg_id" /opt/postgresql-custom/bin/pg_config --configure | grep -F -- '--with-blocksize=32' >/dev/null || fail "PostgreSQL build does not use 32 KiB pages"
     for _ in {1..60}; do
       if docker exec "$pg_id" sh -c "$pg_check" 2>/dev/null; then
-        info "POSTGRESQL: PASS block_size=32768. Check the FOD schema before installing the client."
+        info "POSTGRESQL: PASS block_size=32768. For a new empty database run sudo ./fod.install init pg with the same PostgreSQL settings."
         exit 0
       fi
       sleep 2
@@ -196,7 +273,7 @@ if [[ "$component" == pg ]]; then
   }
 
   # Wznow tylko pierwszy start. Uzyj stalego ID, aby nie uruchomic innego kontenera o tej samej nazwie.
-  if (( APPLY && START )) && grep -Fxq "$PG_CONTAINER" <<<"$names"; then
+  if [[ "$ACTION" == init ]] || { (( APPLY && START )) && grep -Fxq "$PG_CONTAINER" <<<"$names"; }; then
     pg_id="$(docker inspect --type container -f '{{.Id}}' "$PG_CONTAINER")" || fail "Cannot identify PostgreSQL container"
     [[ "$pg_id" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid PostgreSQL container ID"
     net_id="$(docker network inspect -f '{{.Id}}' "$NETWORK")" || fail "Cannot verify PostgreSQL network"
@@ -207,8 +284,9 @@ if [[ "$component" == pg ]]; then
     IFS='|' read -r actual_name pg_state actual_image network_mode mount_count pg_mount <<<"$identity"
     [[ "$actual_name" == "/$PG_CONTAINER" ]] || fail "Unexpected PostgreSQL container name"
     expected_state=created
+    if [[ "$ACTION" == init ]]; then expected_state=running; fi
     if (( REPAIR_PG )); then expected_state=exited; fi
-    [[ "$pg_state" == "$expected_state" ]] || fail "Cannot resume first start of $PG_CONTAINER: state=$pg_state, expected $expected_state"
+    [[ "$pg_state" == "$expected_state" ]] || fail "$PG_CONTAINER: state=$pg_state, expected $expected_state"
     [[ "$actual_image" == "$pg_image" ]] || fail "PostgreSQL image differs from the pinned image: $actual_image"
     [[ "$network_mode" == "$net_id" || "$network_mode" == "$NETWORK" ]] ||
       fail "PostgreSQL network mismatch: mode=$network_mode, expected $NETWORK ($net_id)"
@@ -216,8 +294,6 @@ if [[ "$component" == pg ]]; then
       fail "Expected one bind from $TARGET/data to /var/lib/postgresql, found count=$mount_count ($pg_mount)"
     [[ -d "$TARGET/data" && ! -L "$TARGET/data" && -f "$TARGET/.env" && ! -L "$TARGET/.env" ]] ||
       fail "Missing or unsafe PostgreSQL installation files"
-    first_entry="$(find "$TARGET/data" -mindepth 1 -print -quit)" || fail "Cannot inspect PostgreSQL data directory"
-    [[ -z "$first_entry" || "$REPAIR_PG" == 1 ]] || fail "PostgreSQL data directory is not empty"
     # Porownaj parametry bez wypisywania hasla ani ladowania pliku .env jako kodu.
     grep -Fxq "POSTGRES_DB=$PG_DATABASE" "$TARGET/.env" &&
       grep -Fxq "POSTGRES_USER=$PG_USER" "$TARGET/.env" &&
@@ -225,6 +301,12 @@ if [[ "$component" == pg ]]; then
       docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$pg_id" |
         grep -E '^POSTGRES_(DB|USER|PASSWORD)=' | sort | cmp -s - <(sort "$TARGET/.env") ||
       fail "PostgreSQL settings do not match the existing installation"
+    if [[ "$ACTION" == init ]]; then
+      init_pg_schema
+      exit 0
+    fi
+    first_entry="$(find "$TARGET/data" -mindepth 1 -print -quit)" || fail "Cannot inspect PostgreSQL data directory"
+    [[ -z "$first_entry" || "$REPAIR_PG" == 1 ]] || fail "PostgreSQL data directory is not empty"
     prepare_pg_data
     info "Starting the previously created PostgreSQL container $PG_CONTAINER"
     start_pg
@@ -280,16 +362,6 @@ if [[ "$component" == pg ]]; then
   exit 0
 fi
 
-case "$VERSION" in
-  3.5.28)
-    IMAGE_DIGEST=sha256:328fafa639fbf23e887722ebce85fc9941ea2910cf969ae46b00fbd6a4c94f59
-    MANIFEST_SHA=c5e3276e7a44b57819475121e228fa9c3aa32d5dda8b9382adb1394016fc605f ;;
-  3.5.27)
-    IMAGE_DIGEST=sha256:e450210a91a314b0d251481f004b5d9983a98d02732d816f8996876c62017b59
-    MANIFEST_SHA=5e4464d5ec9ba504262d7315091b0d31213b4856e3ee24366f8f0b665eb73f8d ;;
-  *) fail "No published, pinned FOD image for $VERSION" ;;
-esac
-IMAGE_TAG="ghcr.io/stachwk/fod-client:${VERSION}"
 read_installation() {
   unit="$SYSTEMD_DIR/fod-compose.service"
   propagation="$SYSTEMD_DIR/fod-mount-propagation.service"

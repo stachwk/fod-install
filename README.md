@@ -52,6 +52,36 @@ sudo ./fod.install install pg --apply --start
 
 If you ran `install pg --apply` without `--start`, repeat the command with the same settings and add `--start`. The installer checks the container in `created` state, its image, network, data directory and credentials before starting it. It refuses to reuse a nonempty data directory. A successful block size check confirms PostgreSQL readiness only. Initialize the FOD schema once on a new, empty database before installing the client.
 
+### Initialize the FOD schema
+
+After PostgreSQL reports readiness, initialize the new, empty database once.
+The first command below is optional. The second writes the schema immediately.
+
+```bash
+sudo ./fod.install init pg --dry-run
+sudo ./fod.install init pg
+```
+
+Use the same `--target`, `--pg-container`, `--network`, `--pg-database` and
+`--pg-user` values as in `install pg` if you changed any defaults. This
+command requires a healthy local container managed by this installer.
+It checks for 32 KiB PostgreSQL pages and runs the pinned client image
+with `mkfs.fod init` using 32 KiB FOD blocks. It skips an existing schema
+44 with no upgrade in progress and refuses to migrate other schemas.
+
+Back up `/opt/fod-pg/schema-admin.password` securely. This file is created
+with mode 0600 under the PostgreSQL target. It is separate from the
+PostgreSQL password in `.env`. The current mkfs tool takes the schema
+password as a process argument inside the temporary container. Run on a
+trusted host. If initialization fails, inspect the database and keep the
+secret. The installer will not overwrite it on retry.
+
+After `INIT: PASS`, install the client using a separate target.
+
+```bash
+sudo ./fod.install install client --apply --start --target /opt/fod-client-readwrite-1
+```
+
 ### Recover a failed first start
 
 If a new container repeatedly reports permission denied while creating

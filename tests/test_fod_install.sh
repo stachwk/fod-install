@@ -257,6 +257,7 @@ case "$1" in
   inspect)
     case "$*" in
       *'.Config.Env'*) cat "$pg_fixture/.env" ;;
+      *'.State.Health.Status'*) echo healthy ;;
       *'.HostConfig.NetworkMode'*)
         printf '/fod-pg-primary-1|%s|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|%s|1|bind|%s/data|/var/lib/postgresql\n' "$pg_state" "${mock_network:-$(printf '%064d' 1)}" "$pg_fixture" ;;
       *) printf '%064d\n' 2 ;;
@@ -272,6 +273,14 @@ case "$1" in
     esac ;;
   pull|start) ;;
   run)
+    if [[ "$*" == *'--network container:'* ]]; then
+      [[ "$*" == *'mkfs.fod init --block-size 32768'* ]] || exit 93
+      read -r pass && read -r admin || exit 94
+      [[ "$pass" == "$(sed -n 's/^POSTGRES_PASSWORD=//p' "$pg_fixture/.env")" &&
+         "$admin" == "$(cat "$pg_fixture/schema-admin.password")" &&
+         "$pass" != "$admin" && "$*" != *"$admin"* && "$*" != *"$pass"* ]] || exit 95
+      exit 0
+    fi
     # Uruchom rzeczywisty filtr katalogow bez zmiany praw na hoscie.
     [[ "$*" == *'--network none --user 0:0 --entrypoint /bin/sh'* ]] || exit 90
     data="${10#type=bind,src=}"
@@ -282,7 +291,13 @@ case "$1" in
     script="${script/cd \/var\/lib\/postgresql/cd .}"
     /bin/sh -cu "chown() { :; }; chmod() { :; }; gosu() { :; }; $script" ;;
   create) echo testid ;;
-  exec) echo --with-blocksize=32 ;;
+  exec)
+    case "$3" in
+      'FOD_SQL=SHOW block_size') echo 32768 ;;
+      *to_regnamespace*) echo "$db_state" ;;
+      *fod.schema_version*) echo '44|false' ;;
+      *) echo --with-blocksize=32 ;;
+    esac ;;
   *) exit 99 ;;
 esac
 MOCK
@@ -324,6 +339,21 @@ MOCK
     touch "$pg_fixture/data/18/docker/PG_VERSION"
     if pg_state=exited "$ROOT/fod.install" "${repair[@]}" >"$TMP/out" 2>&1; then exit 1; fi
     if grep -Fxq start "$LOG"; then exit 1; fi
+    cmp "$TMP/pg-before" "$pg_fixture/.env"
+    # Inicjalizacja jest jawna i jednorazowa. Sprawdz brak zmian przy ponowieniu.
+    export pg_state=running
+    init=(init pg --target "$pg_fixture")
+    : > "$LOG"
+    db_state=EMPTY "$ROOT/fod.install" "${init[@]}" --dry-run >"$TMP/out"
+    if db_state=NONEMPTY "$ROOT/fod.install" "${init[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+    [[ ! -e "$pg_fixture/schema-admin.password" ]]
+    db_state=EMPTY "$ROOT/fod.install" "${init[@]}" >"$TMP/out"
+    grep -Fq 'INIT: PASS' "$TMP/out"
+    [[ "$(stat -c %a "$pg_fixture/schema-admin.password")" == 600 ]]
+    cp "$pg_fixture/schema-admin.password" "$TMP/admin-before"
+    db_state=EXISTING "$ROOT/fod.install" "${init[@]}" >"$TMP/out"
+    cmp "$TMP/admin-before" "$pg_fixture/schema-admin.password"
+    [[ "$(grep -Fxc run "$LOG")" == 1 ]]
     cmp "$TMP/pg-before" "$pg_fixture/.env"
   )
   cat > "$BIN/docker" <<'MOCK'
