@@ -1,0 +1,698 @@
+#!/usr/bin/env bash
+# Docker installer for a FOD client or a separate new PostgreSQL server.
+set -u
+set -o pipefail
+
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
+info() { printf 'INFO: %s\n' "$*"; }
+usage() {
+  cat <<'HELP'
+Użycie:
+  fod.install install pg [--target DIR] [--pg-container NAME] [--network NAME]
+      [--pg-database NAME] [--pg-user USER] [--dry-run | --apply [--start]]
+  fod.install install client [--mode docker|native] [--version X.Y.Z]
+      [--target DIR] [--mount-dir DIR] [--in-place]
+      [--pg-container NAME | --pg-host HOST --pg-port PORT --pg-user USER]
+      [--pg-database NAME] [--pg-schema NAME] [--network NAME]
+      [--apply] [--start] [--docs-dir DIR]
+  fod.install uninstall [client|fod] [--stop] [--target DIR] [--mount-dir DIR] [--dry-run | --apply]
+  fod.install uninstall pg [--target DIR] [--pg-container NAME] [--dry-run | --apply]
+  fod.install status [--target DIR] [--mount-dir DIR]
+      Pokazuje stan usług, kontenera i montowania bez wprowadzania zmian.
+
+Bez --apply wyświetlany jest plan. Samo install oznacza install client.
+install pg tworzy nowy serwer PostgreSQL 18.7 (32 KiB) w /opt/fod-pg.
+--apply tworzy kontener, --start także go uruchamia. Bez inicjalizacji schematu FOD.
+install client wymaga istniejącej bazy FOD. Domyślna wersja klienta to 3.5.28. Dostępna jest też wersja 3.5.27.
+uninstall --apply usuwa zatrzymany kontener klienta i jego jednostki systemd.
+Opcja --stop pozwala wcześniej zatrzymać klienta przez SIGTERM.
+uninstall pg --apply usuwa tylko zatrzymany kontener z install pg. Dane i sieć zostają.
+Deinstalacja klienta zachowuje konfigurację, montowanie bazowe i dane. Wymaga Docker, systemd i flock.
+Nowy klient używa /srv/fod/mounts/fod/<projekt>/<sesja>. Opcja --mount-dir wskazuje dokładny punkt dla nowej instalacji.
+Dla klienta --in-place pozwala dodać nową,
+wersjonowaną konfigurację do istniejącego targetu bez nadpisywania .env,
+fod.ini ani compose.yaml. --apply przygotowuje instalację i jednostki systemd;
+--start jawnie włącza oraz uruchamia wyłącznie klienta FOD. PostgreSQL i jego
+wolumeny nie są zatrzymywane ani modyfikowane.
+HELP
+}
+
+MODE=docker
+VERSION=3.5.28
+TARGET=/opt/fod
+explicit_mount=0
+MOUNT=/srv/fod/mounts/fod
+DOCS_DIR=
+IN_PLACE=0
+APPLY=0
+START=0
+ACTION=install
+PG_HOST=
+PG_PORT=5432
+PG_USER=foduser
+PG_CONTAINER=fod-pg-primary-1
+PG_DATABASE=foddbname
+PG_SCHEMA=fod
+NETWORK=fod-pg-network
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+SYSTEMD_DIR="${FOD_INSTALL_SYSTEMD_DIR:-/etc/systemd/system}"
+LOCK_FILE="${FOD_INSTALL_LOCK_FILE:-/run/lock/fod.install.lock}"
+DRY_RUN=0
+case "${1:-}" in install|uninstall|status) ACTION=$1; shift ;; esac
+component=client
+STOP=0
+if [[ "$ACTION" != status ]]; then
+  case "${1:-}" in
+    client|fod) shift ;;
+    pg|postgres|postgresql) component=pg; TARGET=/opt/fod-pg; shift ;;
+  esac
+fi
+while (($#)); do
+  if [[ "$component" == pg && "$ACTION" == uninstall ]]; then
+    case "$1" in
+      --target|--pg-container|--apply|--dry-run|--help|-h) ;;
+      *) fail "Opcja niedostępna dla uninstall pg: $1" ;;
+    esac
+  elif [[ "$component" == pg ]]; then
+    case "$1" in
+      --target|--pg-container|--network|--pg-database|--pg-user|--apply|--start|--dry-run|--help|-h) ;;
+      *) fail "Opcja niedostępna dla install pg: $1" ;;
+    esac
+  fi
+  case "$1" in
+    install|uninstall|status) fail "Podpolecenie musi wystąpić raz na początku" ;;
+    --mode|--version|--target|--mount-dir|--docs-dir|--pg-host|--pg-port|--pg-user|--pg-container|--pg-database|--pg-schema|--network)
+      (($# >= 2)) || fail "Brak wartości dla $1"
+      case "$1" in
+        --mode) MODE=$2 ;; --version) VERSION=$2 ;; --target) TARGET=$2 ;;
+        --mount-dir) explicit_mount=1; MOUNT=$2 ;; --docs-dir) DOCS_DIR=$2 ;;
+        --pg-host) PG_HOST=$2 ;; --pg-port) PG_PORT=$2 ;; --pg-user) PG_USER=$2 ;;
+        --pg-container) PG_CONTAINER=$2 ;; --pg-database) PG_DATABASE=$2 ;;
+        --pg-schema) PG_SCHEMA=$2 ;; --network) NETWORK=$2 ;;
+      esac
+      shift 2 ;;
+    --in-place) IN_PLACE=1; shift ;;
+    --apply) APPLY=1; shift ;;
+    --stop) [[ "$ACTION" == uninstall ]] || fail "--stop tylko dla uninstall client"; STOP=1; shift ;;
+    --start) START=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) fail "Nieznany argument: $1" ;;
+  esac
+done
+
+TARGET_FINAL="$TARGET"
+(( ! DRY_RUN || ! APPLY )) || fail "--dry-run wyklucza --apply"
+case "$MODE" in docker|native) ;; *) fail "Nieznany tryb: $MODE" ;; esac
+[[ "$TARGET" == /* && "$MOUNT" == /* && "$TARGET" != / && "$MOUNT" != / && "$TARGET" != "$MOUNT" ]] || fail "Wymagane różne, bezwzględne ścieżki target i mount"
+[[ "$TARGET" != *" "* && "$TARGET" != *$'\n'* && "$TARGET" != *$'\r'* &&
+   "$MOUNT" != *" "* && "$MOUNT" != *$'\n'* && "$MOUNT" != *$'\r'* ]] ||
+  fail "Ścieżki ze spacjami lub znakami nowej linii nie są obsługiwane"
+for ident in "$PG_DATABASE" "$PG_SCHEMA" "$PG_CONTAINER" "$PG_USER" "$NETWORK"; do
+  [[ "$ident" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || fail "Nieprawidłowy identyfikator PostgreSQL/Docker: $ident"
+done
+[[ "$PG_PORT" =~ ^[0-9]+$ ]] && (( 10#$PG_PORT >= 1 && 10#$PG_PORT <= 65535 )) || fail "Nieprawidłowy port PostgreSQL"
+if [[ -n "$PG_HOST" ]]; then
+  [[ "$PG_HOST" =~ ^[a-zA-Z0-9._:%-]+$ ]] || fail "Nieprawidłowy host PostgreSQL"
+fi
+if [[ "$component" == pg ]]; then
+  (( ! START || APPLY )) || fail "--start wymaga --apply"
+  [[ "$TARGET" =~ ^/[a-zA-Z0-9._/-]+$ && ! -L "$TARGET" && "$TARGET" == "$(realpath -m -- "$TARGET")" ]] || fail "Nieprawidłowy katalog PostgreSQL"
+  pg_image=ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec
+  if [[ "$ACTION" == uninstall ]]; then
+    if (( APPLY )); then
+      (( EUID == 0 )) || fail "uninstall pg --apply wymaga root"
+      exec 8>"$LOCK_FILE" || fail "Nie można otworzyć blokady instalatora"
+      flock -n 8 || fail "Inna instalacja FOD już działa"
+    fi
+    info "UNINSTALL PLAN: PostgreSQL container=$PG_CONTAINER target=$TARGET"
+    names="$(docker ps -a --format '{{.Names}}')" || fail "Nie można sprawdzić kontenerów"
+    if ! grep -Fxq "$PG_CONTAINER" <<<"$names"; then
+      info "Kontener $PG_CONTAINER nie istnieje. Brak kontenera do usunięcia. Katalogi, sieci i wolumeny pozostają."
+      exit 0
+    fi
+    [[ -f "$TARGET/.env" && -d "$TARGET/data" && ! -L "$TARGET/data" ]] || fail "Brak instalacji PostgreSQL w $TARGET"
+    id="$(docker inspect --type container -f '{{.Id}}' "$PG_CONTAINER")" || fail "Brak kontenera PostgreSQL"
+    [[ "$id" =~ ^[a-f0-9]{64}$ ]] || fail "Nieprawidłowy ID PostgreSQL"
+    pg_identity="$(docker inspect -f '{{.Name}}|{{.Config.Image}}|{{len .Mounts}}|{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}{{end}}' "$id")" || fail "Brak danych kontenera"
+    [[ "$pg_identity" == "/$PG_CONTAINER|$pg_image|1|bind|$TARGET/data|/var/lib/postgresql" ]] || fail "Kontener nie odpowiada instalacji pg w $TARGET"
+    state="$(docker inspect -f '{{.State.Status}}' "$id")" || fail "Brak stanu PostgreSQL"
+    info "Stan=$state. Usunięcie tylko kontenera. Dane, konfiguracja i sieć zostają."
+    (( APPLY )) || exit 0
+    [[ "$state" == exited || "$state" == created ]] || fail "PostgreSQL nie jest zatrzymany"
+    docker rm "$id" || fail "Nie można usunąć kontenera PostgreSQL"
+    info "UNINSTALL: PASS (PostgreSQL)"
+    exit 0
+  fi
+  info "PLAN: PostgreSQL 18.7 (32 KiB) target=$TARGET container=$PG_CONTAINER network=$NETWORK database=$PG_DATABASE user=$PG_USER"
+  info "Nowy serwer bez schematu FOD. Wymaga wolnej nazwy kontenera, nowego katalogu i pustej lub własnej sieci fod-pg-network. Nie podłącza wcześniejszych wolumenów."
+  if (( APPLY )); then
+    (( EUID == 0 )) || fail "--apply wymaga root"
+    exec 8>"$LOCK_FILE" || fail "Nie można otworzyć blokady instalatora"
+    flock -n 8 || fail "Inna instalacja FOD już działa"
+  fi
+  names="$(docker ps -a --format '{{.Names}}')" || fail "Docker niedostępny"
+  networks="$(docker network ls --format '{{.Name}}')" || fail "Nie można sprawdzić sieci"
+  net_id=
+  if grep -Fxq "$NETWORK" <<<"$networks"; then
+    metadata="$(docker network inspect -f '{{.Id}}|{{.Name}}|{{.Driver}}|{{.Scope}}|{{len .Containers}}|{{with index .Labels "com.docker.compose.project"}}{{.}}{{end}}|{{with index .Labels "com.docker.compose.network"}}{{.}}{{end}}|{{with index .Labels "org.fod.install.pg"}}{{.}}{{end}}' "$NETWORK")" ||
+      fail "Nie można potwierdzić sieci $NETWORK"
+    net_id="${metadata%%|*}"
+    [[ "$net_id" =~ ^[a-f0-9]{64}$ && (
+      "$metadata" == "$net_id|$NETWORK|bridge|local|0|||$TARGET" ||
+      "$metadata" == "$net_id|fod-pg-network|bridge|local|0|||" && "$NETWORK" == fod-pg-network
+    ) ]] || fail "Sieć $NETWORK jest zajęta lub nie należy do tej instalacji FOD"
+    info "Ponowne użycie pustej sieci FOD: $NETWORK"
+  fi
+  if grep -Fxq "$PG_CONTAINER" <<<"$names"; then
+    (( ! APPLY )) || fail "Kontener $PG_CONTAINER już istnieje"
+    info "Kontener $PG_CONTAINER już istnieje"
+  fi
+  if [[ -e "$TARGET" || -L "$TARGET" ]]; then
+    (( ! APPLY )) || fail "Istniejący katalog PostgreSQL: $TARGET"
+    info "Katalog $TARGET już istnieje"
+  fi
+  if (( ! APPLY )); then
+    info "DRY RUN: bez zmian"
+    exit 0
+  fi
+  docker pull "$pg_image" >/dev/null || fail "Nie udało się pobrać PostgreSQL"
+  umask 077
+  password="$(openssl rand -hex 32)" || fail "Nie można wygenerować hasła"
+  mkdir -m 0700 -- "$TARGET" || fail "Nie można utworzyć $TARGET"
+  mkdir -- "$TARGET/data" || fail "Nie można utworzyć katalogu danych"
+  printf 'POSTGRES_DB=%s\nPOSTGRES_USER=%s\nPOSTGRES_PASSWORD=%s\n' "$PG_DATABASE" "$PG_USER" "$password" > "$TARGET/.env" || fail "Błąd zapisu .env"
+  unset password
+  if [[ -z "$net_id" ]]; then
+    net_id="$(docker network create --label "org.fod.install.pg=$TARGET" "$NETWORK")" || fail "Nie można utworzyć sieci"
+  fi
+  [[ "$(docker network inspect -f '{{len .Containers}}' "$net_id")" == 0 ]] ||
+    fail "Sieć $NETWORK zniknęła lub została zajęta. Zachowano $TARGET"
+  pg_check='PGPASSWORD="$POSTGRES_PASSWORD" /opt/postgresql-custom/bin/psql -Xw -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "SHOW block_size" | grep -Fxq 32768'
+  pg_id="$(docker create --name "$PG_CONTAINER" --network "$net_id" --network-alias primary \
+    --restart unless-stopped --env-file "$TARGET/.env" --mount "type=bind,src=$TARGET/data,dst=/var/lib/postgresql" \
+    --health-cmd "$pg_check" --health-interval 3s --health-timeout 5s --health-retries 30 "$pg_image")" ||
+    fail "Nie można utworzyć kontenera. Zachowano $TARGET i sieć $NETWORK"
+  info "Utworzono $PG_CONTAINER. Dane dostępowe w $TARGET/.env"
+  if (( START )); then
+    docker start "$pg_id" >/dev/null || fail "Nie można uruchomić $PG_CONTAINER"
+    docker exec "$pg_id" /opt/postgresql-custom/bin/pg_config --configure | grep -F -- '--with-blocksize=32' >/dev/null || fail "Niezgodna kompilacja PostgreSQL"
+    for _ in {1..60}; do
+      if docker exec "$pg_id" sh -c "$pg_check" 2>/dev/null; then
+        info "POSTGRESQL: PASS block_size=32768"
+        exit 0
+      fi
+      sleep 2
+    done
+    fail "Nie potwierdzono gotowości PostgreSQL 32 KiB"
+  fi
+  exit 0
+fi
+
+case "$VERSION" in
+  3.5.28)
+    IMAGE_DIGEST=sha256:328fafa639fbf23e887722ebce85fc9941ea2910cf969ae46b00fbd6a4c94f59
+    MANIFEST_SHA=c5e3276e7a44b57819475121e228fa9c3aa32d5dda8b9382adb1394016fc605f ;;
+  3.5.27)
+    IMAGE_DIGEST=sha256:e450210a91a314b0d251481f004b5d9983a98d02732d816f8996876c62017b59
+    MANIFEST_SHA=5e4464d5ec9ba504262d7315091b0d31213b4856e3ee24366f8f0b665eb73f8d ;;
+  *) fail "Brak opublikowanego, przypiętego obrazu FOD $VERSION" ;;
+esac
+IMAGE_TAG="ghcr.io/stachwk/fod-client:${VERSION}"
+read_installation() {
+  unit="$SYSTEMD_DIR/fod-compose.service"
+  propagation="$SYSTEMD_DIR/fod-mount-propagation.service"
+  if [[ ! -f "$unit" ]] || ! grep -Fxq "WorkingDirectory=$TARGET" "$unit"; then
+    (( ! APPLY )) || fail "Brak jednostki FOD dla wskazanego katalogu"
+    info "Brak zarządzanej instalacji dla tego katalogu"
+    exit 0
+  fi
+  [[ "$TARGET" =~ ^/[a-zA-Z0-9._/-]+$ && -f "$propagation" ]] || fail "Nieprawidłowa instalacja"
+  for file in "$unit" "$propagation"; do
+    [[ ! -L "$file" && "$(systemctl show --value -p FragmentPath "${file##*/}")" == "$file" &&
+       -z "$(systemctl show --value -p DropInPaths "${file##*/}")" &&
+       "$(systemctl show --value -p NeedDaemonReload "${file##*/}")" == no ]] || fail "Niezgodna jednostka $file"
+  done
+  stop="$(grep '^ExecStop=' "$unit")"
+  project="$(awk '{print $6}' <<<"$stop")"
+  override="$(awk '{print $10}' <<<"$stop")"
+  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ &&
+     "$stop" == "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t 30 fod" &&
+     "${override%/*}" == "$TARGET" && "${override##*/}" =~ ^compose(-[0-9.]+)?\.override\.yaml$ &&
+     -f "$override" && ! -L "$override" ]] || fail "Nieznana konfiguracja Compose"
+  name="$(sed -n 's/^    container_name: //p' "$override")"
+  fs="$(sed -n 's/^      FOD_FUSE_FSNAME: "\(.*\)"$/\1/p' "$override")"
+  path="$(sed -n 's/^ExecStart=\/usr\/bin\/mount --make-rshared //p' "$propagation")"
+  [[ "$name" =~ ^fod-client-[a-f0-9]{16}$ && "$fs" =~ ^fod:[a-zA-Z0-9_.-]+:[a-f0-9]{16}$ &&
+     "${fs##*:}" == "${name#fod-client-}" && "$path" =~ ^/[a-zA-Z0-9._/-]+$ &&
+     "$path" != / && ( "$explicit_mount" == 0 || "$path" == "$MOUNT" ) ]] || fail "Niezgodna sesja lub ścieżka"
+  grep -Fxq "        source: $path" "$override" || fail "Niezgodny bind FOD"
+}
+
+mount_state() {
+  awk -v p="$path" -v fs="$fs" '
+    $5==p {
+      n++
+      for(i=7;i<=NF;i++) if($i=="-") {
+        if($(i+1)=="fuse" && $(i+2)==fs && $4=="/") {
+          group=""
+          for(j=7;j<i;j++) if($j~/^shared:[0-9]+$/) group=$j
+          if(++fuse==1) {dev=$3; peer=group}
+          else if(dev!=$3 || !group || peer!=group) foreign=1
+        }
+        else if($4==p && $(i+1)~/^(ext4|xfs)$/ && / shared:[0-9]+ /) bind++
+        break
+      }
+    }
+    $5!=p && (index($5,p"/")==1 || index($0," "fs" ")) {foreign=1}
+    END {
+      if(foreign || n!=bind+fuse || bind>1 || fuse>2 || (fuse==2 && bind!=1)) print "ambiguous"
+      else if(fuse) print "fuse"
+      else if(bind) print "bind"
+      else print "absent"
+    }' /proc/self/mountinfo
+}
+
+if [[ "$ACTION" == status ]]; then
+  (( ! APPLY && ! START && ! IN_PLACE )) || fail "status działa wyłącznie w trybie odczytu"
+  read_installation
+  info "target=$TARGET project=$project container=$name"
+  info "mount=$path session=$fs"
+  for service in fod-compose.service fod-mount-propagation.service; do
+    state="$(systemctl show --value -p ActiveState "$service")" || fail "Brak stanu $service"
+    info "$service=$state"
+  done
+  layer="$(mount_state)" || fail "Brak mountinfo"
+  info "mount_state=$layer"
+  containers="$(docker ps -a --filter "name=^/${name}$" --format '{{.Names}}')" || fail "Docker niedostępny"
+  if [[ -z "$containers" ]]; then
+    [[ "$layer" == bind ]] || fail "Brak kontenera, mount_state=$layer"
+    info "STATUS: PREPARED (kontener jeszcze nie istnieje)"
+    exit 0
+  fi
+  details="$(docker inspect --type container -f '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} image={{.Config.Image}}' "$name")" || fail "Brak stanu kontenera"
+  info "container_state=$details"
+  [[ "$layer" != ambiguous ]] || fail "Niejednoznaczne montowanie"
+  exit 0
+fi
+
+if [[ "$ACTION" == uninstall ]]; then
+  (( ! START && ! IN_PLACE )) || fail "uninstall nie obsługuje --start ani --in-place"
+  if (( APPLY )); then
+    (( EUID == 0 )) || fail "uninstall --apply wymaga root"
+    exec 8>"$LOCK_FILE" || fail "Nie można otworzyć blokady instalatora"
+    flock -n 8 || fail "Inna instalacja FOD już działa"
+  fi
+  info "UNINSTALL PLAN: target=$TARGET"
+  read_installation
+  id="$(docker inspect --type container -f '{{.Id}}' "$name")" || fail "Brak kontenera klienta"
+  [[ "$id" =~ ^[a-f0-9]{64}$ ]] || fail "Niepoprawny ID kontenera"
+  identity="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{range .Mounts}}{{if eq .Destination "/mnt/fod"}}{{.Source}}{{end}}{{end}}' "$id")"
+  [[ "$identity" == "$TARGET|$project|fod|$path" ]] || fail "Kontener należy do innej instalacji"
+  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | grep -Fx "FOD_FUSE_FSNAME=$fs" >/dev/null || fail "Inna sesja FUSE"
+  info "Klient $name, sesja $fs, mount=$path. Usunięcie kontenera i obu jednostek FOD. Konfiguracja, bind i PostgreSQL pozostają."
+  (( APPLY )) || exit 0
+  lock="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/fod/mount-session.lock"}}{{.Source}}{{end}}{{end}}' "$id")"
+  [[ "$lock" == "$TARGET/fod-mount-session.lock" || "$lock" == "$TARGET/runtime/fod-mount-session-"*.lock ]] &&
+    [[ -f "$lock" && ! -L "$lock" ]] || fail "Nieznana blokada"
+  if (( STOP )) && [[ "$(docker inspect -f '{{.State.Status}}' "$id")" == running ]]; then
+    [[ "$(mount_state)" == fuse ]] || fail "Niepotwierdzona sesja FUSE"
+    timeout 40 docker stop --signal SIGTERM --timeout -1 "$id" >/dev/null || fail "Nie potwierdzono zatrzymania klienta"
+  fi
+  exec 9<"$lock" || fail "Brak blokady"
+  flock -n 9 || fail "Aktywna sesja FOD. Najpierw zatrzymaj klienta lub użyj uninstall client --stop --apply"
+  [[ "$(docker inspect -f '{{.State.Status}}' "$id")" == exited ]] || fail "Najpierw zatrzymaj klienta FOD"
+  awk -v p="$path" -v fs="$fs" '
+    $5==p {if (++n>1 || $4!=p || $0 !~ / - (ext4|xfs) /) exit 1}
+    index($5,p"/")==1 || index($0," "fs" ") {exit 1}
+  ' /proc/self/mountinfo || fail "Aktywne lub niejednoznaczne montowanie"
+  systemctl disable --now fod-compose.service fod-mount-propagation.service || fail "Nie można wyłączyć usług"
+  docker rm "$id" || fail "Nie można usunąć klienta"
+  rm -- "$unit" "$propagation" || fail "Nie można usunąć jednostek"
+  systemctl daemon-reload || fail "Błąd przeładowania systemd"
+  info "UNINSTALL: PASS"
+  exit 0
+fi
+(( ! START || APPLY )) || fail "--start wymaga --apply"
+if (( IN_PLACE )) && [[ ! -d "$TARGET" ]]; then fail "--in-place wymaga istniejącego targetu: $TARGET"; fi
+if (( ! IN_PLACE )) && [[ -e "$TARGET" || -L "$TARGET" ]]; then
+  fail "Istnieje target; użyj --in-place, aby zachować istniejącą konfigurację: $TARGET"
+fi
+(( ! APPLY || EUID == 0 )) || fail "--apply wymaga root (uruchom przez sudo)"
+
+TEMPLATE_ROOT="${DOCS_DIR:-$SCRIPT_DIR}/installer/templates/docker/$VERSION"
+verify_template() {
+  local root=$1 actual key file pair
+  [[ -f "$root/manifest" && -f "$root/compose.yaml" && -f "$root/.env.example" && -f "$root/fod.ini.example" ]] ||
+    fail "Brak kompletnego szablonu FOD $VERSION: $root"
+  actual="$(sha256sum "$root/manifest" | awk '{print $1}')"
+  [[ "$actual" == "$MANIFEST_SHA" ]] || fail "Nieznany lub zmieniony manifest konfiguracji FOD $VERSION"
+  grep -Fxq "version=$VERSION" "$root/manifest" || fail "Wersja manifestu nie pasuje"
+  for pair in "compose:compose.yaml" "env_example:.env.example" "ini_example:fod.ini.example"; do
+    key=${pair%%:*}; file=${pair#*:}
+    actual="$(sha256sum "$root/$file" | awk '{print $1}')"
+    grep -Fxq "${key}_sha256=$actual" "$root/manifest" || fail "Niepoprawny SHA-256 $file"
+  done
+}
+if [[ "$MODE" == native ]]; then
+  fail "Brak opublikowanego, zweryfikowanego pakietu natywnego FOD $VERSION"
+fi
+verify_template "$TEMPLATE_ROOT"
+info "TEMPLATE: PASS (FOD $VERSION, SHA-256 manifestu i plików zgodne)"
+
+if (( IN_PLACE )); then
+  [[ -f "$TARGET/compose.yaml" && -f "$TARGET/.env" && -f "$TARGET/fod.ini" ]] || fail "Target nie zawiera kompletnej instalacji FOD: $TARGET"
+  BASE_COMPOSE="$TARGET/compose.yaml"
+  ENV_FILE="$TARGET/.env"
+  FOD_INI="$TARGET/fod.ini"
+  PROJECT="fod-${VERSION//./-}"
+  FS_KEY="$(printf '%s\0%s\0%s\0%s' "$PROJECT" primary "$PG_PORT" "$PG_DATABASE" | sha256sum | cut -c1-16)"
+  MOUNT="${MOUNT%/}/${PROJECT}/${FS_KEY}"
+  [[ ! -L "$TARGET/compose-${VERSION}.override.yaml" ]] || fail "Wersjonowany override jest dowiązaniem symbolicznym"
+  [[ ! -L "$TARGET/runtime/fod-mount-session-${VERSION}.lock" ]] || fail "Blokada sesji jest dowiązaniem symbolicznym"
+  LOCK_BIND="$TARGET/runtime/fod-mount-session-${VERSION}.lock"
+  OVERRIDE="$TARGET/compose-${VERSION}.override.yaml"
+else
+  [[ -d "$(dirname -- "$TARGET")" ]] || fail "Brak katalogu nadrzędnego targetu"
+  PROJECT="$(printf '%s' "$(basename -- "$TARGET")" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9_-' '-')"
+  [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "Nieprawidłowa nazwa projektu Compose"
+  BASE_COMPOSE="$TARGET/compose.yaml"
+  ENV_FILE="$TARGET/.env"
+  FOD_INI="$TARGET/fod.ini"
+  LOCK_BIND="$TARGET/fod-mount-session.lock"
+  OVERRIDE="$TARGET/compose.override.yaml"
+fi
+check_fresh_mount() {
+  [[ "$(realpath -m -- "$MOUNT")" == "$MOUNT" ]] || fail "Mountpoint wymaga bezpośredniej ścieżki bez dowiązań"
+  awk -v p="$MOUNT" '$5==p || index($5,p"/")==1 || (index(p,$5"/")==1 && / - fuse[. ]/) {exit 1}' /proc/self/mountinfo ||
+    fail "Konflikt z istniejącym montowaniem: $MOUNT"
+  [[ ! -e "$MOUNT" && ! -L "$MOUNT" ]] || fail "Mountpoint już istnieje; nie zostanie użyty: $MOUNT"
+}
+
+# Keep the FUSE identity stable per installation/database so retries cannot
+# create another mount session at a different path.
+if (( IN_PLACE )); then
+  # Preserve identifiers already recorded in versioned overrides.
+  key="$(printf '%s\0%s\0%s\0%s' "$PROJECT" "${PG_HOST:-$PG_CONTAINER}" "$PG_PORT" "$PG_DATABASE" | sha256sum | cut -c1-16)"
+else
+  canonical_target="$(realpath -m -- "$TARGET")" || fail "Nie można ustalić ścieżki instalacji"
+  key="$(printf '%s\0' "$canonical_target" "$NETWORK" "${PG_HOST:-$PG_CONTAINER}" "$PG_PORT" "$PG_DATABASE" "$PG_SCHEMA" | sha256sum | cut -c1-16)" || fail "Nie można ustalić sesji FOD"
+  if (( ! explicit_mount )); then
+    MOUNT="$MOUNT/$PROJECT/$key"
+  fi
+  [[ "$MOUNT" != "$canonical_target" && "$MOUNT" != "$canonical_target/"* ]] || fail "Mountpoint wewnątrz katalogu instalacji"
+  check_fresh_mount
+fi
+FSNAME="fod:${PG_DATABASE}:${key}"
+CONTAINER_NAME="fod-client-${key}"
+
+[[ -f "$FOD_INI" ]] || { (( IN_PLACE )) && fail "Brak istniejącego fod.ini"; }
+
+# Parse the current FOD INI without sourcing or executing its contents.
+ini_dbname= ini_user=
+if [[ -f "$FOD_INI" ]]; then
+  in_database=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"; line="${line%%;*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ "$line" == \[*\] ]] && { [[ "$line" == '[database]' ]] && in_database=1 || in_database=0; continue; }
+    (( in_database )) || continue
+    key="${line%%=*}"; value="${line#*=}"
+    key="${key//[[:space:]]/}"; value="${value#"${value%%[![:space:]]*}"}"; value="${value%"${value##*[![:space:]]}"}"
+    case "$key" in dbname) ini_dbname=$value ;; user) ini_user=$value ;; esac
+  done < "$FOD_INI"
+fi
+if (( IN_PLACE )); then
+  [[ "$ini_dbname" == "$PG_DATABASE" && "$ini_user" == "$PG_USER" ]] || fail "Parametry --pg-database/--pg-user nie pasują do $FOD_INI"
+  grep -Eq "^FOD_PG_DATABASE=['\"]?${PG_DATABASE}['\"]?$" "$ENV_FILE" || grep -Eq "^POSTGRES_DB=['\"]?${PG_DATABASE}['\"]?$" "$ENV_FILE" || fail "Baza w .env nie pasuje do żądanej bazy"
+  grep -Eq "^FOD_PG_USER=['\"]?${PG_USER}['\"]?$" "$ENV_FILE" || grep -Eq "^POSTGRES_USER=['\"]?${PG_USER}['\"]?$" "$ENV_FILE" || fail "Użytkownik w .env nie pasuje do żądanego użytkownika"
+fi
+
+for cmd in docker findmnt mount mountpoint flock sha256sum systemctl install cp mv awk grep getconf sed sort head mktemp; do
+  command -v "$cmd" >/dev/null 2>&1 || fail "Brak programu: $cmd"
+done
+if (( APPLY )); then
+  docker info >/dev/null 2>&1 || fail "Docker daemon jest niedostępny"
+  docker compose version >/dev/null 2>&1 || fail "Wymagany Docker Compose v2"
+  [[ -c /dev/fuse ]] || fail "Brak /dev/fuse"
+  long_bit="$(getconf LONG_BIT 2>/dev/null || true)"
+  [[ "$long_bit" =~ ^[0-9]+$ && "$long_bit" -ge 64 ]] || fail "Wymagany 64-bitowy lub szerszy userspace"
+  kernel="$(uname -r | sed 's/-.*//')"
+  [[ "$(printf '%s\n%s\n' 6.17.0 "$kernel" | sort -V | head -n1)" == 6.17.0 ]] || fail "Wymagany Linux 6.17.0 lub nowszy"
+fi
+
+# Confirm the exact public image manifest before any host files are written.
+if (( APPLY )); then
+  manifest="$(docker buildx imagetools inspect "$IMAGE_TAG" 2>/dev/null)" || fail "Nie można odczytać manifestu GHCR dla $IMAGE_TAG"
+  remote_digest="$(awk '/^Digest:/ {print $2; exit}' <<< "$manifest")"
+  [[ "$remote_digest" == "$IMAGE_DIGEST" ]] || fail "Digest GHCR nie pasuje do zatwierdzonego FOD $VERSION"
+  info "IMAGE: PASS ($IMAGE_TAG@$IMAGE_DIGEST)"
+else
+  info "IMAGE: PLAN ($IMAGE_TAG@$IMAGE_DIGEST)"
+fi
+IMAGE_REF="ghcr.io/stachwk/fod-client@${IMAGE_DIGEST}"
+
+# PostgreSQL is queried read-only. This installer never creates a database or
+# runs schema migrations.
+run_sql() {
+  local db=$1 sql=$2
+  if [[ -n "$PG_HOST" ]]; then
+    command -v psql >/dev/null 2>&1 || return 3
+    PGCONNECT_TIMEOUT=5 psql -X -w -v ON_ERROR_STOP=1 -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$db" -Atqc "$sql"
+  else
+    docker exec -e FOD_PROBE_SQL="$sql" -e FOD_PROBE_DB="$db" "$PG_CONTAINER" sh -c '
+      printf "%s\n" "$FOD_PROBE_SQL" | PGPASSWORD="$POSTGRES_PASSWORD" psql -X -w -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$FOD_PROBE_DB" -Atqf -
+    '
+  fi
+}
+if (( APPLY )) && [[ -z "$PG_HOST" ]]; then
+  [[ "$(docker inspect -f '{{.State.Running}}' "$PG_CONTAINER" 2>/dev/null || true)" == true ]] || fail "Kontener PostgreSQL $PG_CONTAINER nie działa. Klient wymaga działającego serwera z zainicjalizowanym schematem FOD."
+  db_health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$PG_CONTAINER" 2>/dev/null || true)"
+  [[ "$db_health" == healthy || "$db_health" == none ]] || fail "PostgreSQL container is not healthy: $db_health"
+fi
+if (( APPLY )); then
+  db_result="$(run_sql postgres "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_database WHERE datname='$PG_DATABASE') THEN 'EXISTS' ELSE 'ABSENT' END" 2>/dev/null)" || db_result=UNKNOWN
+  [[ "$db_result" == EXISTS ]] || fail "PostgreSQL database preflight is $db_result; expected existing database $PG_DATABASE"
+  schema_result="$(run_sql "$PG_DATABASE" "SELECT schema_number::text || '|' || minimum_client_version || '|' || upgrade_in_progress::text FROM \"$PG_SCHEMA\".schema_version" 2>/dev/null)" || schema_result=UNKNOWN
+  [[ "$schema_result" =~ ^([0-9]+)\|([0-9]+\.[0-9]+\.[0-9]+)\|(true|false)$ ]] || fail "Schemat FOD jest nieznany lub niejednoznaczny"
+  schema_number=${BASH_REMATCH[1]}; minimum_version=${BASH_REMATCH[2]}; upgrading=${BASH_REMATCH[3]}
+  [[ "$schema_number" == 44 && "$upgrading" == false ]] || fail "Niezgodny schemat FOD: number=$schema_number upgrade_in_progress=$upgrading"
+  [[ "$(printf '%s\n%s\n' "$minimum_version" "$VERSION" | sort -V | head -n1)" == "$minimum_version" ]] || fail "Klient $VERSION jest starszy od minimum schematu $minimum_version"
+  info "POSTGRESQL: PASS (database=$PG_DATABASE schema=$schema_number minimum_client=$minimum_version migration=false)"
+fi
+
+if (( APPLY )) && [[ -z "$PG_HOST" ]]; then
+  [[ "$(docker network inspect -f '{{.Name}}' "$NETWORK" 2>/dev/null || true)" == "$NETWORK" ]] || fail "Brak sieci Docker PostgreSQL: $NETWORK"
+fi
+if (( IN_PLACE )); then
+  old_state="$(docker inspect -f '{{.State.Status}}' fod-client 2>/dev/null || true)"
+  [[ "$old_state" != running && "$old_state" != restarting ]] || fail "Stary kontener FOD nadal działa; zatrzymaj go kontrolowanie przed instalacją"
+fi
+
+if (( ! APPLY )); then
+  info "PLAN: target=$TARGET mount=$MOUNT project=$PROJECT network=$NETWORK"
+  info "DRY RUN: bez zmian w plikach, kontenerach, PostgreSQL ani montowaniach."
+  exit 0
+fi
+[[ -z "$PG_HOST" ]] || fail "--apply dla zdalnego PostgreSQL wymaga obsługi bezpiecznego magazynu hasła; obecnie dostępny jest tylko istniejący lokalny kontener PostgreSQL"
+
+start_client() {
+  systemctl enable fod-mount-propagation.service fod-compose.service >/dev/null || fail "Nie można włączyć jednostek FOD"
+  systemctl start fod-compose.service || fail "Start FOD przez systemd nie powiódł się"
+  healthy=0
+  for _ in {1..60}; do
+    state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+    case "$state" in
+      running\|healthy) healthy=1; break ;;
+      exited\|*|dead\|*) systemctl stop fod-compose.service >/dev/null 2>&1 || true; fail "FOD zakończył pracę podczas startu: $state" ;;
+    esac
+    sleep 2
+  done
+  (( healthy )) || { systemctl stop fod-compose.service >/dev/null 2>&1 || true; fail "FOD nie osiągnął health=healthy w ciągu 120 sekund"; }
+  info "START: PASS (container=$CONTAINER_NAME health=healthy mount=$MOUNT)"
+}
+
+# Applying is serialized separately from FOD's session lock. The FOD lock is
+# acquired by the frontend itself and must not be held across docker compose up.
+exec 8>"$LOCK_FILE" || fail "Nie można otworzyć blokady instalatora"
+flock -n 8 || fail "Inna instalacja FOD już działa"
+if (( ! IN_PLACE )); then
+  [[ ! -e "$TARGET" && ! -L "$TARGET" ]] || fail "Target pojawił się równolegle; odmawiam nadpisania"
+fi
+
+docker pull "$IMAGE_REF" >/dev/null || fail "Nie udało się pobrać przypiętego obrazu FOD"
+labels="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}|{{index .Config.Labels "org.fod.container.role"}}' "$IMAGE_REF" 2>/dev/null)" || fail "Nie można sprawdzić etykiet obrazu"
+[[ "$labels" == "$VERSION|client" ]] || fail "Nieprawidłowe etykiety obrazu: $labels"
+docker run --rm --entrypoint /usr/local/bin/fod-container-preflight "$IMAGE_REF" --image-only >/dev/null || fail "Preflight obrazu FOD nie powiódł się"
+
+if (( IN_PLACE )) && [[ -e "$OVERRIDE" ]]; then
+  read_installation
+  [[ "$project" == "$PROJECT" && "$override" == "$OVERRIDE" &&
+     "$path" == "$MOUNT" && "$fs" == "$FSNAME" && "$name" == "$CONTAINER_NAME" &&
+     -f "$LOCK_BIND" && ! -L "$LOCK_BIND" ]] || fail "Inna instalacja lub sesja FOD"
+  for expected in "    image: $IMAGE_REF" "    name: $NETWORK" "        source: $LOCK_BIND"; do
+    grep -Fxq "$expected" "$override" || fail "Niezgodna konfiguracja klienta"
+  done
+  grep -Fxq "ExecStart=/usr/bin/docker compose --env-file $ENV_FILE -p $PROJECT -f $BASE_COMPOSE -f $OVERRIDE up -d --no-deps fod" "$unit" || fail "Inna jednostka startowa"
+  layer="$(mount_state)" || fail "Brak mountinfo"
+  if [[ "$layer" == fuse ]]; then
+    [[ "$(docker inspect -f '{{.State.Running}}|{{.Config.Image}}' "$name")" == "true|$IMAGE_REF" ]] || fail "Niezgodny kontener"
+    info "INSTALL: sesja FOD już działa"
+  else
+    [[ "$layer" == bind ]] || fail "Nie potwierdzono pojedynczego współdzielonego bind"
+    [[ -z "$(find "$path" -mindepth 1 -maxdepth 1 -print -quit || echo error)" ]] || fail "Katalog montowania nie jest pusty"
+    flock -n "$LOCK_BIND" true || fail "Blokada sesji zajęta"
+    info "INSTALL: rozpoznano przygotowaną instalację"
+    if (( START )); then start_client; fi
+  fi
+  exit 0
+fi
+[[ ! -e "$MOUNT" && ! -L "$MOUNT" ]] || fail "Mountpoint pojawił się równolegle; odmawiam nadpisania"
+
+[[ ! -e "$SYSTEMD_DIR/fod-compose.service" && ! -e "$SYSTEMD_DIR/fod-mount-propagation.service" ]] || fail "Istnieją jednostki systemd FOD; odmawiam ich nadpisania"
+
+# Refuse any existing mount layer at the selected target. A managed host bind
+# underlay may be prepared only on a fresh directory; never reuse an FUSE path.
+if findmnt -rn -M "$MOUNT" >/dev/null 2>&1; then
+  mount_rows="$(findmnt -rn -M "$MOUNT" -o TARGET,FSTYPE,SOURCE 2>/dev/null || true)"
+  [[ "$mount_rows" == "$MOUNT ext4 "* || "$mount_rows" == "$MOUNT xfs "* ]] || fail "Mountpoint ma istniejącą lub niejednoznaczną warstwę: $MOUNT"
+  fail "Mountpoint już jest zamontowany; bezpieczny ponowny start nie może go zastąpić: $MOUNT"
+fi
+
+if (( ! IN_PLACE )); then check_fresh_mount; fi
+# Create the mount underlay first; no FUSE mount or user data is removed.
+install -d -o root -g root -m 0755 "$MOUNT" || fail "Nie można utworzyć mountpointu"
+if ! mountpoint -q "$MOUNT"; then
+  mount --bind "$MOUNT" "$MOUNT" || fail "Nie można przygotować bind-underlay"
+fi
+mount --make-rshared "$MOUNT" || fail "Nie można ustawić propagacji rshared"
+
+if (( ! IN_PLACE )); then
+  staging="$(mktemp -d "$(dirname -- "$TARGET")/.fod.install.XXXXXX")" || fail "Nie można utworzyć staging directory"
+  trap '[[ -z "${staging:-}" ]] || [[ ! -d "$staging" ]] || rm -rf -- "$staging"' EXIT
+  cp -a "$TEMPLATE_ROOT/compose.yaml" "$staging/compose.yaml"
+  cp -a "$TEMPLATE_ROOT/fod.ini.example" "$staging/fod.ini"
+  install -m 0600 /dev/null "$staging/.env"
+  app_password="$(docker exec "$PG_CONTAINER" sh -c 'printf %s "$POSTGRES_PASSWORD"' 2>/dev/null)" || fail "Nie można pobrać hasła z kontenera PostgreSQL"
+  [[ -n "$app_password" && "$app_password" != *$'\n'* ]] || fail "Hasło PostgreSQL puste lub nieprawidłowe"
+  printf '[database]\nhost = %s\nport = %s\ndbname = %s\nuser = %s\n\n[fod]\nenv_first_than_ini = true\nrole = auto\npg_endpoint_routing_enabled = false\npg_runtime_failover_enabled = false\npg_replica_read_routing_enabled = false\nallow_other = false\n' \
+    "${PG_HOST:-primary}" "$PG_PORT" "$PG_DATABASE" "$PG_USER" > "$staging/fod.ini"
+  escaped_password=${app_password//\\/\\\\}; escaped_password=${escaped_password//\'/\\\'}
+  printf "FOD_CLIENT_IMAGE=%s\nFOD_CONTAINER_NAME=%s\nFOD_DOCKER_NETWORK=%s\nFOD_PG_HOST=%s\nFOD_PG_PORT=%s\nFOD_PG_DATABASE=%s\nFOD_PG_USER=%s\nFOD_PG_PASSWORD='%s'\nFOD_MOUNT_DIR=%s\nFOD_FUSE_FSNAME=%s\n" \
+    "$IMAGE_REF" "$CONTAINER_NAME" "$NETWORK" "${PG_HOST:-primary}" "$PG_PORT" "$PG_DATABASE" "$PG_USER" "$escaped_password" "$MOUNT" "$FSNAME" > "$staging/.env"
+  chmod 0600 "$staging/.env" "$staging/fod.ini"
+  OVERRIDE="$staging/compose.override.yaml"
+  FOD_INI="$TARGET_FINAL/fod.ini"
+  LOCK_BIND="$TARGET_FINAL/fod-mount-session.lock"
+  install -m 0666 /dev/null "$staging/fod-mount-session.lock"
+  PASSWORD_YAML=
+else
+  install -m 0666 /dev/null "$LOCK_BIND"
+  PASSWORD_YAML='      FOD_PG_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}'
+fi
+
+cat > "$OVERRIDE" <<EOF_OVERRIDE
+services:
+  fod:
+    image: ${IMAGE_REF}
+    container_name: ${CONTAINER_NAME}
+    restart: "no"
+    environment:
+      FOD_CONFIG: /etc/fod/fod.ini
+      FOD_FUSE_FSNAME: "${FSNAME}"
+      FOD_MOUNT_SESSION_LOCK: /run/fod/mount-session.lock
+      FOD_PG_HOST: "${PG_HOST:-primary}"
+      FOD_PG_PORT: "${PG_PORT}"
+      FOD_PG_DATABASE: "${PG_DATABASE}"
+      FOD_PG_USER: "${PG_USER}"
+${PASSWORD_YAML}
+    volumes:
+      - type: bind
+        source: ${LOCK_BIND}
+        target: /run/fod/mount-session.lock
+      - type: bind
+        source: ${FOD_INI}
+        target: /etc/fod/fod.ini
+        read_only: true
+      - type: bind
+        source: ${MOUNT}
+        target: /mnt/fod
+        bind:
+          propagation: rshared
+    healthcheck:
+      test: ["CMD-SHELL", "test -n \"$$FOD_FUSE_FSNAME\" && findmnt -rn -M /mnt/fod -o FSTYPE,SOURCE | grep -Fx 'fuse ${FSNAME}'"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    networks:
+      - fod_database
+networks:
+  fod_database:
+    external: true
+    name: ${NETWORK}
+EOF_OVERRIDE
+chmod 0644 "$OVERRIDE"
+# Resolve the final target for fresh installs separately from the staging path.
+if (( ! IN_PLACE )); then
+  staging_dir="$TARGET"
+  staging_dir="$(dirname -- "$TARGET")/$(basename -- "$staging")"
+  mv -- "$staging_dir" "$TARGET_FINAL" || fail "Nie można opublikować konfiguracji instalacji"
+  TARGET="$TARGET_FINAL"
+  BASE_COMPOSE="$TARGET/compose.yaml"
+  ENV_FILE="$TARGET/.env"
+  FOD_INI="$TARGET/fod.ini"
+  OVERRIDE="$TARGET/compose.override.yaml"
+  LOCK_BIND="$TARGET/fod-mount-session.lock"
+fi
+
+if ! docker compose --env-file "$ENV_FILE" -p "$PROJECT" -f "$BASE_COMPOSE" -f "$OVERRIDE" config --quiet; then
+  fail "Wygenerowana konfiguracja Docker Compose jest niepoprawna"
+fi
+
+# Rewrite systemd units with the stable final target and project arguments.
+COMPOSE_ARGS="--env-file $ENV_FILE -p $PROJECT -f $BASE_COMPOSE -f $OVERRIDE"
+cat > "$SYSTEMD_DIR/fod-mount-propagation.service" <<EOF_MOUNT_UNIT
+[Unit]
+Description=Prepare FOD rshared mount underlay
+After=local-fs.target
+Before=fod-compose.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/bin/install -d -o root -g root -m 0755 ${MOUNT}
+ExecStart=/bin/sh -c '/usr/bin/mountpoint -q ${MOUNT} || /usr/bin/mount --bind ${MOUNT} ${MOUNT}'
+ExecStart=/usr/bin/mount --make-rshared ${MOUNT}
+
+[Install]
+WantedBy=multi-user.target
+EOF_MOUNT_UNIT
+cat > "$SYSTEMD_DIR/fod-compose.service" <<EOF_FOD_UNIT
+[Unit]
+Description=FOD Docker client ${VERSION}
+Requires=docker.service fod-mount-propagation.service
+After=docker.service fod-mount-propagation.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=${TARGET}
+ExecStartPre=/bin/sh -c 'for i in \$(seq 1 60); do /usr/bin/docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" ${PG_CONTAINER} 2>/dev/null | /usr/bin/grep -Eq "^(healthy|running)$" && exit 0; /bin/sleep 2; done; exit 1'
+ExecStart=/usr/bin/docker compose ${COMPOSE_ARGS} up -d --no-deps fod
+ExecStop=/usr/bin/docker compose ${COMPOSE_ARGS} stop -t 30 fod
+TimeoutStartSec=150
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target
+EOF_FOD_UNIT
+chmod 0644 "$SYSTEMD_DIR/fod-mount-propagation.service" "$SYSTEMD_DIR/fod-compose.service"
+systemctl daemon-reload || fail "systemctl daemon-reload nie powiódł się"
+if (( START )); then
+  start_client
+else
+  info "APPLY: pliki i nieaktywne jednostki przygotowane; kontener nie został uruchomiony"
+fi
+info "PASS: instalacja FOD $VERSION image=$IMAGE_REF target=$TARGET mount=$MOUNT"

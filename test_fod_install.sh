@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/fod-installer-independent.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+BIN="$TMP/bin"
+mkdir -p "$BIN"
+LOG="$TMP/calls"
+: >"$LOG"
+
+cat >"$BIN/docker" <<'MOCK'
+#!/usr/bin/env bash
+printf 'docker %s\n' "$*" >>"$CALL_LOG"
+exit 90
+MOCK
+cat >"$BIN/psql" <<'MOCK'
+#!/usr/bin/env bash
+printf 'psql %s\n' "$*" >>"$CALL_LOG"
+[[ "${PSQL_MODE:-ok}" == ok ]] || exit 1
+case "$*" in
+  *"pg_database"*) printf 'EXISTS\n' ;;
+  *"schema_version"*) printf '44|3.5.22|false\n' ;;
+  *) exit 1 ;;
+esac
+MOCK
+cat >"$BIN/findmnt" <<'MOCK'
+#!/usr/bin/env bash
+printf 'findmnt %s\n' "$*" >>"$CALL_LOG"
+if [[ "$*" == *'-o TARGET,SOURCE,FSTYPE'* ]]; then
+  printf '/tmp/active-fod fod:demo fuse.fod\n'
+fi
+MOCK
+for tool in git cargo; do
+  cat >"$BIN/$tool" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s %s\n' "${0##*/}" "$*" >>"$CALL_LOG"
+exit 90
+MOCK
+done
+for tool in docker psql findmnt git cargo; do chmod +x "$BIN/$tool"; done
+export CALL_LOG="$LOG"
+
+# Default Docker plan needs only bundled files and does not probe the host DB,
+# even when Docker is present. It also works without Git and Cargo.
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode docker --target "$TMP/new-target" --mount-dir "$TMP/new-mount")"
+grep -Fq 'TEMPLATE: PASS' <<<"$output"
+grep -Fq 'DRY RUN:' <<<"$output"
+! grep -Eq '^(docker|psql|git|cargo) ' "$LOG"
+
+grep -Fq 'IMAGE: PLAN (ghcr.io/stachwk/fod-client:3.5.28@sha256:328fafa639fbf23e887722ebce85fc9941ea2910cf969ae46b00fbd6a4c94f59)' <<<"$output"
+legacy="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --version 3.5.27 --target "$TMP/legacy" --mount-dir "$TMP/legacy-mount")"
+grep -Fq 'fod-client:3.5.27@sha256:e450210a91a314b0d251481f004b5d9983a98d02732d816f8996876c62017b59' <<<"$legacy"
+plan="$(PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall --target "$TMP" --mount-dir "$TMP/new-mount" --dry-run)"
+grep -Fq 'UNINSTALL PLAN:' <<<"$plan"
+help="$(PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall --help)"
+grep -Fq 'fod.install uninstall' <<<"$help"
+if PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall --start --apply >"$TMP/out" 2>&1; then
+  echo 'unsupported uninstall options unexpectedly passed' >&2; exit 1
+fi
+grep -Fq 'uninstall nie obsługuje' "$TMP/out"
+grep -Fq "mount=$TMP/new-mount " <<<"$output"
+client_mount() {
+  PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$1" --pg-database "$2" |
+    sed -n 's/.* mount=\([^ ]*\) project=.*/\1/p'
+}
+mkdir "$TMP/a" "$TMP/b"
+first="$(client_mount "$TMP/a/client-01" demo)"
+[[ "$first" =~ ^/srv/fod/mounts/fod/client-01/[0-9a-f]{16}$ ]]
+[[ "$first" == "$(client_mount "$TMP/a/client-01" demo)" ]]
+[[ "$first" != "$(client_mount "$TMP/a/client-01" other)" ]]
+[[ "$first" != "$(client_mount "$TMP/b/client-01" demo)" ]]
+if PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$TMP/client" --mount-dir "$TMP/a" >"$TMP/out" 2>&1; then exit 1; fi
+grep -Fq 'Mountpoint już istnieje' "$TMP/out"
+
+# The bundled healthcheck must let Compose interpolate the configured FSNAME
+# at container runtime and verify the actual kernel FUSE type/source.
+grep -Fq 'findmnt -rn -M /mnt/fod -o FSTYPE,SOURCE' "$ROOT/installer/templates/docker/3.5.28/compose.yaml"
+grep -Fq 'fuse $$FOD_FUSE_FSNAME' "$ROOT/installer/templates/docker/3.5.28/compose.yaml"
+
+# In-place planning keeps existing user files and derives a distinct stable
+# mount path from the deployment and database identity.
+mkdir -p "$TMP/in-place/runtime"
+cp "$ROOT/installer/templates/docker/3.5.28/compose.yaml" "$TMP/in-place/compose.yaml"
+cp "$ROOT/installer/templates/docker/3.5.28/.env.example" "$TMP/in-place/.env"
+cp "$ROOT/installer/templates/docker/3.5.28/fod.ini.example" "$TMP/in-place/fod.ini"
+sed -i 's/^FOD_PG_DATABASE=.*/FOD_PG_DATABASE=foddbname/; s/^FOD_PG_USER=.*/FOD_PG_USER=foduser/' "$TMP/in-place/.env"
+sed -i 's/^dbname =.*/dbname = foddbname/; s/^user =.*/user = foduser/' "$TMP/in-place/fod.ini"
+cp "$TMP/in-place/.env" "$TMP/env.before"
+cp "$TMP/in-place/fod.ini" "$TMP/ini.before"
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --in-place --target "$TMP/in-place" --mount-dir "$TMP/mount-base" --pg-database foddbname --pg-user foduser)"
+grep -Fq "$TMP/mount-base/fod-3-5-28/" <<<"$output"
+cmp "$TMP/env.before" "$TMP/in-place/.env"
+cmp "$TMP/ini.before" "$TMP/in-place/fod.ini"
+
+# An explicit remote PostgreSQL target is read-only and mocked.
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode docker --target "$TMP/remote-target" --mount-dir "$TMP/remote-mount" --pg-host pg.example.test --pg-user foduser)"
+grep -Fq 'DRY RUN:' <<<"$output"
+output="$(PSQL_MODE=fail PATH="$BIN:$PATH" "$ROOT/fod.install" --mode docker --target "$TMP/unavailable-target" --mount-dir "$TMP/unavailable-mount" --pg-host pg.example.test --pg-user foduser)"
+[[ ! -e "$TMP/unavailable-target" && ! -e "$TMP/unavailable-mount" ]]
+
+# User-supplied docs are subject to the same pinned manifest and file hashes.
+mkdir -p "$TMP/docs/installer/templates/docker"
+cp -a "$ROOT/installer/templates/docker/3.5.28" "$TMP/docs/installer/templates/docker/"
+printf '\n# tampered\n' >>"$TMP/docs/installer/templates/docker/3.5.28/compose.yaml"
+if PATH="$BIN:$PATH" "$ROOT/fod.install" --docs-dir "$TMP/docs" --target "$TMP/bad-doc-target" --mount-dir "$TMP/bad-doc-mount" >"$TMP/out" 2>&1; then
+  echo 'tampered docs unexpectedly passed' >&2; exit 1
+fi
+grep -Fq 'Niepoprawny SHA-256 compose.yaml' "$TMP/out"
+
+# Unsupported versions and absent native artifacts fail closed.
+if PATH="$BIN:$PATH" "$ROOT/fod.install" --version 3.5.26 --target "$TMP/old-target" --mount-dir "$TMP/old-mount" >"$TMP/out" 2>&1; then
+  echo 'unsupported template version unexpectedly passed' >&2; exit 1
+fi
+if PATH="$BIN:$PATH" "$ROOT/fod.install" --mode native --target "$TMP/native-target" --mount-dir "$TMP/native-mount" >"$TMP/out" 2>&1; then
+  echo 'missing native artifact unexpectedly passed' >&2; exit 1
+fi
+grep -Fq 'Brak opublikowanego, zweryfikowanego pakietu natywnego' "$TMP/out"
+
+# Existing paths are rejected before any database or Docker probe, and no
+# active FUSE mount is ever unmounted.
+for flag in --apply --start; do
+  if PATH="$BIN:$PATH" "$ROOT/fod.install" "$flag" >"$TMP/out" 2>&1; then
+    echo "$flag unexpectedly passed" >&2; exit 1
+  fi
+done
+: >"$LOG"
+mkdir "$TMP/existing"
+if PATH="$BIN:$PATH" "$ROOT/fod.install" --target "$TMP/existing" --mount-dir "$TMP/other" --pg-host pg.example.test --pg-user foduser >"$TMP/out" 2>&1; then
+  echo 'existing target unexpectedly passed' >&2; exit 1
+fi
+grep -Fq 'Istnieje target' "$TMP/out"
+[[ ! -s "$LOG" ]]
+if grep -R -E 'umount[[:space:]]+(-[lf][[:space:]]+)?' "$ROOT/fod.install"; then
+  echo 'installer contains an unmount command' >&2; exit 1
+fi
+[[ ! -e "$TMP/new-target" && ! -e "$TMP/new-mount" ]]
+
+
+# Run the destructive branch only on a temporary fixture with fake commands.
+export fixture="$TMP/fixture" FOD_INSTALL_SYSTEMD_DIR="$TMP/units" FOD_INSTALL_LOCK_FILE="$TMP/install.lock"
+mkdir "$fixture" "$FOD_INSTALL_SYSTEMD_DIR"
+touch "$fixture/fod-mount-session.lock"
+cat > "$fixture/compose.override.yaml" <<EOF
+    container_name: fod-client-0123456789abcdef
+      FOD_FUSE_FSNAME: "fod:demo:0123456789abcdef"
+        source: $TMP/demo
+EOF
+cat > "$FOD_INSTALL_SYSTEMD_DIR/fod-compose.service" <<EOF
+WorkingDirectory=$fixture
+ExecStop=/usr/bin/docker compose --env-file $fixture/.env -p demo -f $fixture/compose.yaml -f $fixture/compose.override.yaml stop -t 30 fod
+EOF
+echo "ExecStart=/usr/bin/mount --make-rshared $TMP/demo" > "$FOD_INSTALL_SYSTEMD_DIR/fod-mount-propagation.service"
+cat > "$BIN/systemctl" <<'MOCK'
+#!/bin/bash
+case "$*" in
+  *FragmentPath*) echo "$FOD_INSTALL_SYSTEMD_DIR/${!#}" ;;
+  *NeedDaemonReload*) echo no ;;
+  *ActiveState*) echo inactive ;;
+  show*) ;;
+  *) echo "$*" >> "$CALL_LOG" ;;
+esac
+MOCK
+cat > "$BIN/docker" <<'MOCK'
+#!/bin/bash
+case "$*" in
+  ps*) exit 0 ;;
+  *'.Id'*) printf '%064d\n' 1 ;;
+  *working_dir*) echo "$fixture|demo|fod|${fixture%/*}/demo" ;;
+  *Config.Env*) echo FOD_FUSE_FSNAME=fod:demo:0123456789abcdef ;;
+  *session.lock*) echo "$fixture/fod-mount-session.lock" ;;
+  *State.Status*) if [[ -f "$fixture/stopped" ]]; then echo exited; else echo "$mock_state"; fi ;;
+  'stop --signal SIGTERM --timeout -1 '*)
+    touch "$fixture/stopped"
+    sed -i '2,$d' "${fixture%/*}/mountinfo" ;;
+  'rm '*) echo "$*" >> "$CALL_LOG" ;;
+  *) exit 1 ;;
+esac
+MOCK
+chmod +x "$BIN/systemctl" "$BIN/docker"
+: > "$LOG"
+sed "s|/proc/self/mountinfo|$TMP/mountinfo|g" "$ROOT/fod.install" > "$TMP/status.sh"
+echo "1 0 8:1 $TMP/demo $TMP/demo rw shared:1 - ext4 /dev/test rw" > "$TMP/mountinfo"
+output="$(PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture")"
+grep -Fq 'STATUS: PREPARED' <<<"$output"
+echo "2 1 0:7 / $TMP/demo rw - fuse fod:other rw" >> "$TMP/mountinfo"
+if PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture" >"$TMP/out" 2>&1; then exit 1; fi
+grep -Fq 'mount_state=ambiguous' "$TMP/out"
+[[ ! -s "$LOG" ]]
+for alias in client fod; do
+  PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall "$alias" --target "$fixture" --dry-run >"$TMP/out"
+done
+cp -a "$FOD_INSTALL_SYSTEMD_DIR" "$TMP/saved"
+for mock_state in running exited; do
+  export mock_state
+  if PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall --target "$fixture" --apply >"$TMP/out" 2>&1; then
+    [[ "$mock_state" == exited && ! -e "$FOD_INSTALL_SYSTEMD_DIR/fod-compose.service" ]]
+    grep -Fxq "rm $(printf '%064d' 1)" "$LOG"
+    [[ -f "$fixture/compose.override.yaml" ]]
+  else
+    [[ ! -s "$LOG" ]]
+    if (( EUID )); then grep -q 'wymaga root' "$TMP/out"
+    else [[ "$mock_state" == running ]] && grep -q 'zatrzymaj klienta' "$TMP/out" || exit 1
+    fi
+  fi
+done
+if (( ! EUID )); then
+  cp "$TMP/saved/"* "$FOD_INSTALL_SYSTEMD_DIR/"
+  sed -i '2,$d' "$TMP/mountinfo"
+  for mid in 2 3; do
+    echo "$mid 1 0:7 / $TMP/demo rw shared:2 - fuse fod:demo:0123456789abcdef rw" >> "$TMP/mountinfo"
+  done
+  mock_state=running PATH="$BIN:$PATH" bash "$TMP/status.sh" uninstall client --target "$fixture" --stop --apply >"$TMP/out"
+  [[ -f "$fixture/stopped" && ! -e "$FOD_INSTALL_SYSTEMD_DIR/fod-compose.service" ]]
+fi
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$TMP/client" --mount-dir "$TMP/client-mount")"
+grep -Fq 'IMAGE: PLAN' <<<"$output"
+cat > "$BIN/docker" <<'MOCK'
+#!/bin/bash
+case "$1 $2" in
+  'ps -a') echo "${occupied:-}" ;;
+  'network ls') echo fod-pg-network ;;
+  'network inspect') printf '%064d|fod-pg-network|%s|local|%s|||\n' 1 "${network_driver:-bridge}" "${members:-0}" ;;
+  *) exit 99 ;;
+esac
+MOCK
+for bad in members=1 network_driver=overlay; do
+  if env "$bad" PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg" >"$TMP/out" 2>&1; then exit 1; fi
+  grep -Fq 'jest zajęta' "$TMP/out"
+done
+PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall pg --target "$TMP/pg" >"$TMP/out"
+grep -Fq 'Brak kontenera do usunięcia' "$TMP/out"
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg")"
+grep -Fq 'PostgreSQL 18.7 (32 KiB)' <<<"$output"
+[[ ! -e "$TMP/pg" ]]
+if "$ROOT/fod.install" install pg --in-place >"$TMP/out" 2>&1; then exit 1; fi
+if (( EUID == 0 )); then
+  cat > "$BIN/docker" <<'MOCK'
+#!/bin/bash
+echo "$1" >> "$CALL_LOG"
+case "$1" in
+  ps) echo "${occupied:-}" ;;
+  network)
+    case "$2" in
+      ls) echo fod-pg-network ;;
+      inspect)
+        if [[ "$*" == *'.Id'* ]]; then printf '%064d|fod-pg-network|bridge|local|0|||\n' 1
+        else echo 0; fi ;;
+      *) exit 99 ;;
+    esac ;;
+  pull|start) ;;
+  create) echo testid ;;
+  exec) echo --with-blocksize=32 ;;
+  *) exit 99 ;;
+esac
+MOCK
+  : > "$LOG"
+  if occupied=fod-pg-primary-1 PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg" --apply >"$TMP/out" 2>&1; then exit 1; fi
+  [[ ! -e "$TMP/pg" ]]
+  grep -Fq 'już istnieje' "$TMP/out"
+  PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg" --apply --start >"$TMP/out"
+  grep -Fq 'block_size=32768' "$TMP/out"
+  [[ "$(stat -c %a "$TMP/pg/.env")" == 600 ]]
+  grep -Eq '^POSTGRES_PASSWORD=[a-f0-9]{64}$' "$TMP/pg/.env"
+  grep -Fxq create "$LOG"
+  grep -Fxq start "$LOG"
+  cat > "$BIN/docker" <<'MOCK'
+#!/bin/bash
+case "$*" in
+  ps*) echo fod-pg-primary-1 ;;
+  *'.Id'*) printf '%064d\n' 1 ;;
+  *'.Config.Image'*) echo "/fod-pg-primary-1|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|1|bind|${fixture%/*}/pg/data|/var/lib/postgresql" ;;
+  *State.Status*) echo "$mock_state" ;;
+  'rm '*) echo "$*" >> "$CALL_LOG" ;;
+  *) exit 99 ;;
+esac
+MOCK
+  : > "$LOG"
+  if mock_state=running PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall pg --target "$TMP/pg" --apply >"$TMP/out" 2>&1; then exit 1; fi
+  [[ ! -s "$LOG" ]]
+  mock_state=exited PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall pg --target "$TMP/pg" --apply >"$TMP/out"
+  grep -Fxq "rm $(printf '%064d' 1)" "$LOG"
+  [[ -d "$TMP/pg/data" && -f "$TMP/pg/.env" ]]
+fi
+echo 'OK fod-install-independent'

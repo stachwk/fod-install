@@ -1,0 +1,45 @@
+services:
+  fod:
+    image: ${FOD_CLIENT_IMAGE:?set a verified FOD_CLIENT_IMAGE}
+    container_name: ${FOD_CONTAINER_NAME:-fod-client}
+    restart: "no"
+    env_file: .env
+    environment:
+      FOD_CONFIG: /etc/fod/fod.ini
+      FOD_PG_PASSWORD: ${FOD_PG_PASSWORD:?set FOD_PG_PASSWORD in .env}
+      FOD_FUSE_FSNAME: ${FOD_FUSE_FSNAME:?set a unique FOD_FUSE_FSNAME in .env}
+      FOD_MOUNT_SESSION_LOCK: /run/fod/mount-session.lock
+    devices:
+      - /dev/fuse:/dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor=unconfined
+    volumes:
+      - ./fod-mount-session.lock:/run/fod/mount-session.lock
+      - ./fod.ini:/etc/fod/fod.ini:ro
+      - type: bind
+        source: ${FOD_MOUNT_DIR:?set a unique FOD_MOUNT_DIR in .env}
+        target: /mnt/fod
+        bind:
+          propagation: rshared
+    command:
+      - mount.fod
+      - none
+      - /mnt/fod
+      - -o
+      - ini=/etc/fod/fod.ini,role=auto,selinux=off,acl=off
+    networks:
+      - fod_database
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - test -n "$$FOD_FUSE_FSNAME" && findmnt -rn -M /mnt/fod -o FSTYPE,SOURCE | grep -Fx "fuse $$FOD_FUSE_FSNAME"
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+networks:
+  fod_database:
+    external: true
+    name: ${FOD_DOCKER_NETWORK:?set the existing PostgreSQL Docker network}
