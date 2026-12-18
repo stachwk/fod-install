@@ -67,11 +67,13 @@ sudo ./fod.install uninstall pg --target /opt/fod-pg --apply
 
 ## Verification
 
-The standalone regression test uses mocked Docker and systemd commands and temporary files. It does not install services or modify a host deployment.
+The standalone regression test uses mocked Docker, PostgreSQL, and systemd commands, synthetic mountinfo, and temporary files. It covers client plans for both bundled versions, database-specific and path-specific mount identities, explicit mount collisions, in-place preservation, remote PostgreSQL planning, invalid or modified templates, the Compose FUSE healthcheck type/source, fail-closed handling of ambiguous mounts, client removal and graceful-stop decisions, PostgreSQL network/container checks, and preservation of PostgreSQL data on removal. Running it as root also exercises the mocked apply/start branches. It does not contact a real database or Docker daemon, mount FUSE, or modify a host deployment; those behaviors require separate isolated integration testing.
 
 ```bash
 bash -n fod.install
+bash -n tests/test_fod_install.sh
 bash tests/test_fod_install.sh
+sudo bash tests/test_fod_install.sh
 ```
 
 See the [public FOD documentation](https://github.com/stachwk/fod-doc) for FOD configuration and deployment guidance.

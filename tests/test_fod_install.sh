@@ -199,7 +199,7 @@ for mock_state in running exited; do
   else
     [[ ! -s "$LOG" ]]
     if (( EUID )); then grep -q 'requires root' "$TMP/out"
-    else [[ "$mock_state" == running ]] && grep -q 'zatrzymaj klienta' "$TMP/out" || exit 1
+    else [[ "$mock_state" == running ]] && grep -q 'Stop the FOD client first' "$TMP/out" || exit 1
     fi
   fi
 done
@@ -225,7 +225,7 @@ esac
 MOCK
 for bad in members=1 network_driver=overlay; do
   if env "$bad" PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg" >"$TMP/out" 2>&1; then exit 1; fi
-  grep -Fq 'jest zajęta' "$TMP/out"
+  grep -Fq 'is occupied or is not owned' "$TMP/out"
 done
 PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall pg --target "$TMP/pg" >"$TMP/out"
 grep -Fq 'Nothing to remove' "$TMP/out"
