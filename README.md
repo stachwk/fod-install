@@ -1,33 +1,81 @@
 # FOD Install
 
-Public installer for deploying the FOD Docker client and a separate PostgreSQL 18 server.
+Public installer for the FOD Docker client and a separate PostgreSQL 18 server. It is maintained independently of the private FOD source repository, so users can obtain the installer without access to FOD source.
 
-This repository is independent of the private FOD source repository. The bundled FOD 3.5.28 client template is verified by SHA-256 before use. PostgreSQL installation selects the published PostgreSQL 18.7 image built with 32 KiB pages.
+## Download and inspect
 
-## Download
+Clone the complete repository. The client installer needs the hash-verified templates kept under `installer/` beside `fod.install`.
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/stachwk/fod-install/main/fod.install
-curl -fsSLO https://raw.githubusercontent.com/stachwk/fod-install/main/LICENSE
-curl -fsSLO https://raw.githubusercontent.com/stachwk/fod-install/main/LICENSE-COMMERCIAL
-chmod 0755 fod.install
+git clone https://github.com/stachwk/fod-install.git ~/git/fod-install
+cd ~/git/fod-install
 ./fod.install --help
 ```
 
-Keep the `installer/` directory next to `fod.install` when installing the client. The installer uses only the bundled, hash-verified template. It does not initialize an FOD database schema.
+The default client version is FOD 3.5.28. Version 3.5.27 is also available. The installer does not install a native package. `--mode native` exits with an error because no verified native package is published here.
 
-## Choose a component
+## Install an FOD client
+
+The client installer expects an existing PostgreSQL server, database, and initialized FOD schema. It checks the schema before applying the configuration. Review the plan first.
 
 ```bash
-sudo ./fod.install install client
-sudo ./fod.install install pg
-sudo ./fod.install status
+sudo ./fod.install install client --target /opt/fod-client-readwrite-01 \
+  --pg-container fod-pg-primary-1 --network fod-pg-network
 ```
 
-Commands display a plan by default. Add `--apply` to prepare a client installation or create a PostgreSQL container. Add `--start` to start that component. Existing paths, containers, networks and mounts are checked before changes. PostgreSQL data is kept in the selected installation directory.
+A new client gets a unique mount path under `/srv/fod/mounts/fod/<project>/<session>`. Use `--mount-dir` to provide an exact unused path. The default target is `/opt/fod`. For an existing managed target, use `--in-place`. This preserves `.env`, `fod.ini`, and `compose.yaml` while creating a versioned client configuration.
 
-See the [public FOD documentation](https://github.com/stachwk/fod-doc) for current deployment guidance and requirements.
+Add `--apply` to prepare files and inactive systemd units. Add `--start` with `--apply` to enable and start the client. The installer does not create or migrate an FOD schema.
+
+```bash
+sudo ./fod.install install client --target /opt/fod-client-readwrite-01 \
+  --pg-container fod-pg-primary-1 --network fod-pg-network --apply --start
+sudo ./fod.install status --target /opt/fod-client-readwrite-01
+```
+
+`status` reports a managed client deployment. It does not report a standalone PostgreSQL installation.
+
+## Install PostgreSQL
+
+`install pg` creates a separate PostgreSQL 18.7 server built with 32 KiB database pages. Defaults are `/opt/fod-pg`, container `fod-pg-primary-1`, and network `fod-pg-network`. The installer generates a password and stores credentials in `/opt/fod-pg/.env` with owner-only permissions. Persistent data is stored in `/opt/fod-pg/data`.
+
+The installer requires a new data directory and an unused container name. It reuses an existing network only when it is an empty local bridge named `fod-pg-network`, or when it is an empty local bridge labeled for the selected installation target. Existing database volumes are never attached. The PostgreSQL server starts without an FOD schema. Initialize FOD separately before installing a client.
+
+```bash
+sudo ./fod.install install pg
+sudo ./fod.install install pg --apply --start
+```
+
+## Status and removal
+
+Client status and uninstall require a managed client deployment. Start with a dry run to confirm the selected target and session.
+
+```bash
+sudo ./fod.install status --target /opt/fod-client-readwrite-01
+sudo ./fod.install uninstall client --target /opt/fod-client-readwrite-01 --dry-run
+sudo ./fod.install uninstall client --target /opt/fod-client-readwrite-01 --stop --apply
+```
+
+`--stop` requests a graceful SIGTERM before removing the client container and FOD systemd units. Configuration, the base bind mount, and PostgreSQL are preserved.
+
+PostgreSQL removal applies only to a stopped container created by `install pg` whose image and bind-mounted data directory match that installation. It removes the container and preserves the data directory and network.
+
+```bash
+sudo ./fod.install uninstall pg --target /opt/fod-pg --dry-run
+sudo ./fod.install uninstall pg --target /opt/fod-pg --apply
+```
+
+## Verification
+
+The standalone regression test uses mocked Docker and systemd commands and temporary files. It does not install services or modify a host deployment.
+
+```bash
+bash -n fod.install
+bash tests/test_fod_install.sh
+```
+
+See the [public FOD documentation](https://github.com/stachwk/fod-doc) for FOD configuration and deployment guidance.
 
 ## License
 
-See `LICENSE` and `LICENSE-COMMERCIAL`.
+This repository is licensed under the Business Source License 1.1. Personal, educational, research, and non-commercial use is allowed. Commercial deployment and other restricted uses require a separate written agreement. Read [`LICENSE`](LICENSE) and [`LICENSE-COMMERCIAL`](LICENSE-COMMERCIAL) before using or redistributing the installer.
