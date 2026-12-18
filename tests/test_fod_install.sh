@@ -170,7 +170,7 @@ cat > "$BIN/systemctl" <<'MOCK'
 case "$*" in
   *FragmentPath*) echo "$FOD_INSTALL_SYSTEMD_DIR/${!#}" ;;
   *NeedDaemonReload*) echo no ;;
-  *ActiveState*) echo inactive ;;
+  *ActiveState*) echo "${unit_state:-inactive}" ;;
   show*) ;;
   *) echo "$*" >> "$CALL_LOG" ;;
 esac
@@ -178,7 +178,7 @@ MOCK
 cat > "$BIN/docker" <<'MOCK'
 #!/bin/bash
 case "$*" in
-  ps*) exit 0 ;;
+  ps*) echo "${existing_client:-}" ;;
   *'.Id'*) printf '%064d\n' 1 ;;
   *working_dir*) echo "$fixture|demo|fod|${fixture%/*}/demo" ;;
   *Config.Env*) echo FOD_FUSE_FSNAME=fod:demo:0123456789abcdef ;;
@@ -197,6 +197,33 @@ sed "s|/proc/self/mountinfo|$TMP/mountinfo|g" "$ROOT/fod.install" > "$TMP/status
 echo "1 0 8:1 $TMP/demo $TMP/demo rw shared:1 - ext4 /dev/test rw" > "$TMP/mountinfo"
 output="$(PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture")"
 grep -Fq 'STATUS: PREPARED' <<<"$output"
+# Usuwanie osieroconych jednostek sprawdzamy tylko w katalogu tymczasowym.
+(
+  export PATH="$BIN:$PATH" FOD_INSTALL_SYSTEMD_DIR="$TMP/orphans"
+  cp -a "$TMP/units" "$FOD_INSTALL_SYSTEMD_DIR"
+  file="$FOD_INSTALL_SYSTEMD_DIR/fod-compose.service"
+  sed -i "s|$fixture|$TMP/missing|g" "$file"
+  sed -n 's/^ExecStop=/ExecStart=/;s/ stop -t 30 fod$/ up -d --no-deps fod/p' "$file" > "$TMP/start"
+  cat "$TMP/start" >> "$file"
+  cleanup=(bash "$TMP/status.sh" uninstall client --target "$TMP/missing" --orphaned-units)
+  "${cleanup[@]}" --dry-run >"$TMP/out"
+  grep -Fq "Orphaned units" "$TMP/out"
+  if unit_state=active "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+  if existing_client='fod-client-old|fod|/opt/fod' "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+  cp "$TMP/mountinfo" "$TMP/original"
+  echo "2 1 0:7 / $TMP/demo rw - fuse fod:other rw" >> "$TMP/mountinfo"
+  if "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+  mv "$TMP/original" "$TMP/mountinfo"
+  [[ -f "$file" && ! -s "$LOG" ]]
+  if (( EUID == 0 )); then
+    cp "$file" "$TMP/expected-unit"
+    "${cleanup[@]}" --apply >"$TMP/out"
+    [[ ! -e "$file" ]]
+    cmp "$FOD_INSTALL_SYSTEMD_DIR"/.fod-backup.*/fod-compose.service "$TMP/expected-unit"
+    if grep -Eq '^(rm |stop fod-compose)' "$LOG"; then exit 1; fi
+    : > "$LOG"
+  fi
+)
 echo "2 1 0:7 / $TMP/demo rw - fuse fod:other rw" >> "$TMP/mountinfo"
 if PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture" >"$TMP/out" 2>&1; then exit 1; fi
 grep -Fq 'mount_state=ambiguous' "$TMP/out"

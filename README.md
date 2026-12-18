@@ -103,6 +103,21 @@ The helper leaves the credentials and parent directory under root ownership.
 
 ## Status and removal
 
+If the client installation directory has disappeared and systemd still has
+both FOD units, inspect the proposed cleanup first. Use the original target.
+
+```bash
+sudo ./fod.install uninstall client --target /opt/fod --orphaned-units --dry-run
+sudo ./fod.install uninstall client --target /opt/fod --orphaned-units --apply
+```
+
+This mode requires an inactive or failed Compose unit, no matching Docker
+client (including stopped containers), and no active or ambiguous mount
+at the recorded path. It backs up the unit files, disables them and removes
+them from systemd. It preserves bind mounts, containers and database files.
+If the installation directory is temporarily unavailable, restore access
+to it before deciding whether the units are obsolete.
+
 Client status and uninstall require a managed client deployment. Start with a dry run to confirm the selected target and session.
 
 ```bash

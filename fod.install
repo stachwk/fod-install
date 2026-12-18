@@ -18,6 +18,7 @@ Usage:
       [--pg-database NAME] [--pg-schema NAME] [--network NAME]
       [--apply] [--start] [--docs-dir DIR]
   fod.install uninstall [client|fod] [--stop] [--target DIR] [--mount-dir DIR] [--dry-run | --apply]
+  fod.install uninstall client --orphaned-units [--target DIR] [--dry-run | --apply]
   fod.install uninstall pg [--target DIR] [--pg-container NAME] [--dry-run | --apply]
   fod.install status [--target DIR] [--mount-dir DIR]
       Reports service, container, and mount state without making changes.
@@ -68,6 +69,7 @@ case "${1:-}" in install|uninstall|status|init) ACTION=$1; shift ;; esac
 if [[ "$ACTION" == init && "${1:-}" != pg ]]; then fail "Usage: fod.install init pg [--dry-run]"; fi
 component=client
 STOP=0
+ORPHANED=0
 if [[ "$ACTION" != status ]]; then
   case "${1:-}" in
     client|fod) shift ;;
@@ -106,6 +108,7 @@ while (($#)); do
     --in-place) IN_PLACE=1; shift ;;
     --apply) APPLY=1; shift ;;
     --stop) [[ "$ACTION" == uninstall ]] || fail "--stop is only available for uninstall client"; STOP=1; shift ;;
+    --orphaned-units) [[ "$ACTION" == uninstall ]] || fail "Only uninstall client supports --orphaned-units"; ORPHANED=1; shift ;;
     --start) START=1; shift ;;
     --repair-permissions) [[ "$component" == pg ]] || fail "Only install pg supports --repair-permissions"; REPAIR_PG=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -366,7 +369,7 @@ read_installation() {
   unit="$SYSTEMD_DIR/fod-compose.service"
   propagation="$SYSTEMD_DIR/fod-mount-propagation.service"
   if [[ ! -f "$unit" ]] || ! grep -Fxq "WorkingDirectory=$TARGET" "$unit"; then
-    (( ! APPLY )) || fail "No FOD service unit found for the specified directory"
+    (( ! APPLY && ! ORPHANED )) || fail "No FOD service unit found for the specified directory"
     info "No managed installation found in this directory"
     exit 0
   fi
@@ -379,10 +382,17 @@ read_installation() {
   stop="$(grep '^ExecStop=' "$unit")"
   project="$(awk '{print $6}' <<<"$stop")"
   override="$(awk '{print $10}' <<<"$stop")"
+  if [[ ! -e "$TARGET" && ! -L "$TARGET" ]] && (( ! ORPHANED )); then
+    fail "Missing $TARGET referenced by $unit. Check uninstall client --orphaned-units --dry-run"
+  fi
   [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ &&
      "$stop" == "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t 30 fod" &&
-     "${override%/*}" == "$TARGET" && "${override##*/}" =~ ^compose(-[0-9.]+)?\.override\.yaml$ &&
-     -f "$override" && ! -L "$override" ]] || fail "Unknown Compose configuration"
+     "${override%/*}" == "$TARGET" && "${override##*/}" =~ ^compose(-[0-9.]+)?\.override\.yaml$ ]] || fail "Unknown Compose command in $unit"
+  if (( ORPHANED )); then
+    remove_orphaned_units
+    exit 0
+  fi
+  [[ -f "$override" && ! -L "$override" ]] || fail "Missing or unsafe Compose override: $override"
   name="$(sed -n 's/^    container_name: //p' "$override")"
   fs="$(sed -n 's/^      FOD_FUSE_FSNAME: "\(.*\)"$/\1/p' "$override")"
   path="$(sed -n 's/^ExecStart=\/usr\/bin\/mount --make-rshared //p' "$propagation")"
@@ -390,6 +400,43 @@ read_installation() {
      "${fs##*:}" == "${name#fod-client-}" && "$path" =~ ^/[a-zA-Z0-9._/-]+$ &&
      "$path" != / && ( "$explicit_mount" == 0 || "$path" == "$MOUNT" ) ]] || fail "Session or path mismatch"
   grep -Fxq "        source: $path" "$override" || fail "FOD bind mount does not match"
+}
+
+remove_orphaned_units() {
+  local clients layer state backup
+  # Brak plikow Compose wyklucza uzycie ExecStop. Nie zatrzymuj klienta w tym trybie.
+  [[ ! -e "$TARGET" && ! -L "$TARGET" && -d "${TARGET%/*}" ]] || fail "Expected an absent installation directory: $TARGET"
+  [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod" ]] ||
+    fail "Unrecognized FOD client start command"
+  path="$(sed -n 's|^ExecStart=/usr/bin/mount --make-rshared ||p' "$propagation")"
+  [[ "$path" =~ ^/[a-zA-Z0-9._/-]+$ && "$path" != / && ( "$explicit_mount" == 0 || "$path" == "$MOUNT" ) ]] ||
+    fail "Unknown propagation path"
+  state="$(systemctl show --value -p ActiveState fod-compose.service)" || fail "Cannot inspect FOD service"
+  [[ "$state" == inactive || "$state" == failed ]] || fail "fod-compose.service is $state. Refusing cleanup"
+  [[ -z "$(grep -E '^ExecStop(Post)?=' "$propagation")" ]] || fail "Unexpected propagation stop command"
+  # Uwzglednij rowniez zatrzymane kontenery oraz stare nazwy klientow.
+  clients="$(docker ps -a --format '{{.Names}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.project.working_dir"}}')" ||
+    fail "Cannot inspect Docker clients"
+  while IFS='|' read -r candidate service directory; do
+    [[ "$candidate" != fod-client && "$candidate" != fod-client-* && "$service" != fod && "$directory" != "$TARGET" ]] ||
+      fail "Container $candidate still exists. Refusing units-only cleanup"
+  done <<<"$clients"
+  # Bez pliku override identyfikator sesji jest nieznany. Dopuszczamy tylko brak montowania albo pojedynczy bind.
+  fs='__unknown_fod_session__'
+  layer="$(mount_state)" || fail "Cannot inspect mounts"
+  [[ "$layer" == absent || "$layer" == bind ]] || fail "Unsafe mount state at $path: $layer"
+  info "Orphaned units: target=$TARGET project=$project mount=$path state=$layer. Only the two unit files will be archived."
+  (( APPLY )) || return 0
+  backup="$(mktemp -d "$SYSTEMD_DIR/.fod-backup.XXXXXXXX")" || fail "Cannot create unit backup"
+  cp -p -- "$unit" "$propagation" "$backup/" || fail "Cannot back up units"
+  info "Unit backup: $backup"
+  systemctl disable fod-compose.service fod-mount-propagation.service || fail "Cannot disable units"
+  systemctl stop fod-mount-propagation.service || fail "Cannot stop propagation unit"
+  cmp -s "$unit" "$backup/fod-compose.service" && cmp -s "$propagation" "$backup/fod-mount-propagation.service" ||
+    fail "Unit files changed during cleanup"
+  rm -- "$unit" "$propagation" || fail "Cannot remove orphaned units"
+  systemctl daemon-reload || fail "Cannot reload systemd"
+  info "UNINSTALL: PASS (orphaned units only)"
 }
 
 mount_state() {
@@ -440,6 +487,7 @@ if [[ "$ACTION" == status ]]; then
 fi
 
 if [[ "$ACTION" == uninstall ]]; then
+  (( ! ORPHANED || ! STOP )) || fail "--orphaned-units cannot be combined with --stop"
   (( ! START && ! IN_PLACE )) || fail "uninstall does not support --start or --in-place"
   if (( APPLY )); then
     (( EUID == 0 )) || fail "uninstall --apply requires root"
@@ -770,7 +818,7 @@ ${PASSWORD_YAML}
         bind:
           propagation: rshared
     healthcheck:
-      test: ["CMD-SHELL", "test -n \"$$FOD_FUSE_FSNAME\" && findmnt -rn -M /mnt/fod -o FSTYPE,SOURCE | grep -Fx 'fuse ${FSNAME}'"]
+      test: ["CMD-SHELL", "test -n \"\$\$FOD_FUSE_FSNAME\" && findmnt -rn -M /mnt/fod -o FSTYPE,SOURCE | grep -Fx 'fuse ${FSNAME}'"]
       interval: 3s
       timeout: 5s
       retries: 30
