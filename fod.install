@@ -9,7 +9,7 @@ usage() {
   cat <<'HELP'
 Usage:
   fod.install install pg [--target DIR] [--pg-container NAME] [--network NAME]
-      [--pg-database NAME] [--pg-user USER] [--dry-run | --apply [--start]]
+      [--pg-database NAME] [--pg-user USER] [--dry-run | --apply [--start [--repair-permissions]]]
   fod.install install client [--mode docker|native] [--version X.Y.Z]
       [--target DIR] [--mount-dir DIR] [--in-place]
       [--pg-container NAME | --pg-host HOST --pg-port PORT --pg-user USER]
@@ -23,6 +23,7 @@ Usage:
 Without --apply, the command prints a plan. Bare install means install client.
 install pg creates a new PostgreSQL 18.7 server (32 KiB) in /opt/fod-pg.
 --apply creates the container. Add --start to start it. This command does not initialize an FOD schema.
+--repair-permissions retries a stopped, failed first start with empty PostgreSQL directories only.
 install client requires an existing FOD database. Client version 3.5.28 is the default. Version 3.5.27 is also available.
 uninstall --apply removes the stopped client container and its systemd units.
 --stop first sends SIGTERM to the client.
@@ -46,6 +47,7 @@ DOCS_DIR=
 IN_PLACE=0
 APPLY=0
 START=0
+REPAIR_PG=0
 ACTION=install
 PG_HOST=
 explicit_container=0
@@ -76,7 +78,7 @@ while (($#)); do
     esac
   elif [[ "$component" == pg ]]; then
     case "$1" in
-      --target|--pg-container|--network|--pg-database|--pg-user|--apply|--start|--dry-run|--help|-h) ;;
+      --target|--pg-container|--network|--pg-database|--pg-user|--apply|--start|--repair-permissions|--dry-run|--help|-h) ;;
       *) fail "Option unavailable for install pg: $1" ;;
     esac
   fi
@@ -96,6 +98,7 @@ while (($#)); do
     --apply) APPLY=1; shift ;;
     --stop) [[ "$ACTION" == uninstall ]] || fail "--stop is only available for uninstall client"; STOP=1; shift ;;
     --start) START=1; shift ;;
+    --repair-permissions) [[ "$component" == pg ]] || fail "Only install pg supports --repair-permissions"; REPAIR_PG=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) fail "Unknown argument: $1" ;;
@@ -125,6 +128,7 @@ if [[ "$component" == client && "$ACTION" == install ]]; then
     fail "Unsupported characters in target or mount path"
 fi
 if [[ "$component" == pg ]]; then
+  (( ! REPAIR_PG || (APPLY && START) )) || fail "--repair-permissions requires --apply --start"
   (( ! START || APPLY )) || fail "--start requires --apply"
   [[ "$TARGET" =~ ^/[a-zA-Z0-9._/-]+$ && ! -L "$TARGET" && "$TARGET" == "$(realpath -m -- "$TARGET")" ]] || fail "Invalid PostgreSQL directory"
   pg_image=ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec
@@ -162,6 +166,22 @@ if [[ "$component" == pg ]]; then
   fi
   names="$(docker ps -a --format '{{.Names}}')" || fail "Docker is unavailable"
   pg_check='PGPASSWORD="$POSTGRES_PASSWORD" /opt/postgresql-custom/bin/psql -Xw -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "SHOW block_size" | grep -Fxq 32768'
+  prepare_pg_data() {
+    # Uzyj konta z przypietego obrazu, takze przy mapowaniu UID przez Dockera.
+    # Nie montuj .env ani pozostalych plikow instalacji w kontenerze pomocniczym.
+    docker run --rm --network none --user 0:0 --entrypoint /bin/sh \
+      --mount "type=bind,src=$TARGET/data,dst=/var/lib/postgresql" "$pg_image" -cu '
+        cd /var/lib/postgresql || exit 1
+        # Tylko pusty katalog lub puste katalogi pozostale po pierwszym starcie PG18.
+        unexpected=$(find . -mindepth 1 -maxdepth 3 ! \( -type d \( -path ./18 -o -path ./18/docker \) \) -print) || exit 1
+        [ -z "$unexpected" ] || exit 1
+        for dir in . ./18 ./18/docker; do
+          [ -d "$dir" ] || continue
+          chown postgres:postgres "$dir" && chmod 0700 "$dir" || exit 1
+          gosu postgres /bin/sh -c "test -w $dir && test -x $dir" || exit 1
+        done
+      ' || fail "Cannot prepare PostgreSQL directories. Check permissions and confirm only empty 18/docker directories exist"
+  }
   start_pg() {
     docker start "$pg_id" >/dev/null || fail "Cannot start $PG_CONTAINER"
     docker exec "$pg_id" /opt/postgresql-custom/bin/pg_config --configure | grep -F -- '--with-blocksize=32' >/dev/null || fail "PostgreSQL build does not use 32 KiB pages"
@@ -186,16 +206,18 @@ if [[ "$component" == pg ]]; then
     # Rozdziel kontrole, zeby wskazac przyczyne odmowy bez ujawniania hasel.
     IFS='|' read -r actual_name pg_state actual_image network_mode mount_count pg_mount <<<"$identity"
     [[ "$actual_name" == "/$PG_CONTAINER" ]] || fail "Unexpected PostgreSQL container name"
-    [[ "$pg_state" == created ]] || fail "Cannot resume first start of $PG_CONTAINER: state=$pg_state, expected created"
+    expected_state=created
+    if (( REPAIR_PG )); then expected_state=exited; fi
+    [[ "$pg_state" == "$expected_state" ]] || fail "Cannot resume first start of $PG_CONTAINER: state=$pg_state, expected $expected_state"
     [[ "$actual_image" == "$pg_image" ]] || fail "PostgreSQL image differs from the pinned image: $actual_image"
     [[ "$network_mode" == "$net_id" || "$network_mode" == "$NETWORK" ]] ||
       fail "PostgreSQL network mismatch: mode=$network_mode, expected $NETWORK ($net_id)"
-    [[ "$identity" == "/$PG_CONTAINER|created|$pg_image|$network_mode|1|bind|$TARGET/data|/var/lib/postgresql" ]] ||
+    [[ "$identity" == "/$PG_CONTAINER|$expected_state|$pg_image|$network_mode|1|bind|$TARGET/data|/var/lib/postgresql" ]] ||
       fail "Expected one bind from $TARGET/data to /var/lib/postgresql, found count=$mount_count ($pg_mount)"
     [[ -d "$TARGET/data" && ! -L "$TARGET/data" && -f "$TARGET/.env" && ! -L "$TARGET/.env" ]] ||
       fail "Missing or unsafe PostgreSQL installation files"
     first_entry="$(find "$TARGET/data" -mindepth 1 -print -quit)" || fail "Cannot inspect PostgreSQL data directory"
-    [[ -z "$first_entry" ]] || fail "PostgreSQL data directory is not empty"
+    [[ -z "$first_entry" || "$REPAIR_PG" == 1 ]] || fail "PostgreSQL data directory is not empty"
     # Porownaj parametry bez wypisywania hasla ani ladowania pliku .env jako kodu.
     grep -Fxq "POSTGRES_DB=$PG_DATABASE" "$TARGET/.env" &&
       grep -Fxq "POSTGRES_USER=$PG_USER" "$TARGET/.env" &&
@@ -203,9 +225,11 @@ if [[ "$component" == pg ]]; then
       docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$pg_id" |
         grep -E '^POSTGRES_(DB|USER|PASSWORD)=' | sort | cmp -s - <(sort "$TARGET/.env") ||
       fail "PostgreSQL settings do not match the existing installation"
+    prepare_pg_data
     info "Starting the previously created PostgreSQL container $PG_CONTAINER"
     start_pg
   fi
+  (( ! REPAIR_PG )) || fail "No existing PostgreSQL container to repair"
   networks="$(docker network ls --format '{{.Name}}')" || fail "Cannot list networks"
   net_id=
   if grep -Fxq "$NETWORK" <<<"$networks"; then
@@ -235,6 +259,7 @@ if [[ "$component" == pg ]]; then
   password="$(openssl rand -hex 32)" || fail "Cannot generate password"
   mkdir -m 0700 -- "$TARGET" || fail "Cannot create $TARGET"
   mkdir -- "$TARGET/data" || fail "Cannot create data directory"
+  prepare_pg_data
   printf 'POSTGRES_DB=%s\nPOSTGRES_USER=%s\nPOSTGRES_PASSWORD=%s\n' "$PG_DATABASE" "$PG_USER" "$password" > "$TARGET/.env" || fail "Cannot write .env"
   unset password
   if [[ -z "$net_id" ]]; then

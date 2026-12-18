@@ -271,12 +271,23 @@ case "$1" in
       *) exit 99 ;;
     esac ;;
   pull|start) ;;
+  run)
+    # Uruchom rzeczywisty filtr katalogow bez zmiany praw na hoscie.
+    [[ "$*" == *'--network none --user 0:0 --entrypoint /bin/sh'* ]] || exit 90
+    data="${10#type=bind,src=}"
+    data="${data%,dst=*}"
+    [[ "$data" == "$test_pg_data" ]] || exit 91
+    script="${!#}"
+    cd "$data" || exit 92
+    script="${script/cd \/var\/lib\/postgresql/cd .}"
+    /bin/sh -cu "chown() { :; }; chmod() { :; }; gosu() { :; }; $script" ;;
   create) echo testid ;;
   exec) echo --with-blocksize=32 ;;
   *) exit 99 ;;
 esac
 MOCK
   : > "$LOG"
+  export test_pg_data="$TMP/pg/data"
   if occupied=fod-pg-primary-1 PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg" --apply >"$TMP/out" 2>&1; then exit 1; fi
   [[ ! -e "$TMP/pg" ]]
   grep -Fq 'already exists' "$TMP/out"
@@ -305,6 +316,15 @@ MOCK
     if pg_state=exited "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"; then exit 1; fi
     if pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --pg-user other --apply --start >"$TMP/out"; then exit 1; fi
     if grep -Fxq start "$LOG"; then exit 1; fi
+    mkdir -p "$pg_fixture/data/18/docker"
+    repair=(install pg --target "$pg_fixture" --apply --start --repair-permissions)
+    pg_state=exited "$ROOT/fod.install" "${repair[@]}" >"$TMP/out"
+    grep -Fxq start "$LOG"
+    : > "$LOG"
+    touch "$pg_fixture/data/18/docker/PG_VERSION"
+    if pg_state=exited "$ROOT/fod.install" "${repair[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+    if grep -Fxq start "$LOG"; then exit 1; fi
+    cmp "$TMP/pg-before" "$pg_fixture/.env"
   )
   cat > "$BIN/docker" <<'MOCK'
 #!/bin/bash

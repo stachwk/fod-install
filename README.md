@@ -52,6 +52,25 @@ sudo ./fod.install install pg --apply --start
 
 If you ran `install pg --apply` without `--start`, repeat the command with the same settings and add `--start`. The installer checks the container in `created` state, its image, network, data directory and credentials before starting it. It refuses to reuse a nonempty data directory. A successful block size check confirms PostgreSQL readiness only. Initialize the FOD schema once on a new, empty database before installing the client.
 
+### Recover a failed first start
+
+If a new container repeatedly reports permission denied while creating
+`/var/lib/postgresql/18/`, inspect its logs and confirm that this is the
+new, uninitialized deployment. For the default container, run
+
+```bash
+sudo docker stop fod-pg-primary-1 &&
+sudo ./fod.install install pg --apply --start --repair-permissions
+```
+
+For custom deployments, use the original container name and installation
+options. Repair requires an exited container with matching settings. The
+pinned image runs a temporary helper without networking to set ownership
+to its own postgres account and mode 0700 on the data directory and any
+empty `18` and `18/docker` directories. Files, symlinks or other directories
+block repair. Keep existing data intact and investigate any refusal.
+The helper leaves the credentials and parent directory under root ownership.
+
 ## Status and removal
 
 Client status and uninstall require a managed client deployment. Start with a dry run to confirm the selected target and session.
