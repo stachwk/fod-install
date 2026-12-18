@@ -48,6 +48,7 @@ APPLY=0
 START=0
 ACTION=install
 PG_HOST=
+explicit_container=0
 PG_PORT=5432
 PG_USER=foduser
 PG_CONTAINER=fod-pg-primary-1
@@ -82,12 +83,12 @@ while (($#)); do
   case "$1" in
     install|uninstall|status) fail "Subcommand must appear once at the beginning" ;;
     --mode|--version|--target|--mount-dir|--docs-dir|--pg-host|--pg-port|--pg-user|--pg-container|--pg-database|--pg-schema|--network)
-      (($# >= 2)) || fail "Missing value for $1"
+      (($# >= 2)) && [[ -n "$2" && "$2" != --* && "$2" != -h ]] || fail "Missing value for $1"
       case "$1" in
         --mode) MODE=$2 ;; --version) VERSION=$2 ;; --target) TARGET=$2 ;;
         --mount-dir) explicit_mount=1; MOUNT=$2 ;; --docs-dir) DOCS_DIR=$2 ;;
         --pg-host) PG_HOST=$2 ;; --pg-port) PG_PORT=$2 ;; --pg-user) PG_USER=$2 ;;
-        --pg-container) PG_CONTAINER=$2 ;; --pg-database) PG_DATABASE=$2 ;;
+        --pg-container) explicit_container=1; PG_CONTAINER=$2 ;; --pg-database) PG_DATABASE=$2 ;;
         --pg-schema) PG_SCHEMA=$2 ;; --network) NETWORK=$2 ;;
       esac
       shift 2 ;;
@@ -111,9 +112,17 @@ case "$MODE" in docker|native) ;; *) fail "Unknown mode: $MODE" ;; esac
 for ident in "$PG_DATABASE" "$PG_SCHEMA" "$PG_CONTAINER" "$PG_USER" "$NETWORK"; do
   [[ "$ident" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || fail "Invalid PostgreSQL/Docker identifier: $ident"
 done
-[[ "$PG_PORT" =~ ^[0-9]+$ ]] && (( 10#$PG_PORT >= 1 && 10#$PG_PORT <= 65535 )) || fail "Invalid PostgreSQL port"
+[[ "$PG_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PG_PORT >= 1 && 10#$PG_PORT <= 65535 )) || fail "Invalid PostgreSQL port"
 if [[ -n "$PG_HOST" ]]; then
+  (( ! explicit_container )) || fail "Choose either --pg-host or --pg-container"
   [[ "$PG_HOST" =~ ^[a-zA-Z0-9._:%-]+$ ]] || fail "Invalid PostgreSQL host"
+  # Odrzuc niewspierany tryb przed kontaktem z baza i Dockerem.
+  (( ! APPLY )) || fail "Remote PostgreSQL supports planning only. Omit --apply"
+fi
+if [[ "$component" == client && "$ACTION" == install ]]; then
+  # Sciezki trafiaja do plikow Compose i polecen systemd.
+  [[ "$TARGET" =~ ^/[a-zA-Z0-9._/-]+$ && "$MOUNT" =~ ^/[a-zA-Z0-9._/-]+$ ]] ||
+    fail "Unsupported characters in target or mount path"
 fi
 if [[ "$component" == pg ]]; then
   (( ! START || APPLY )) || fail "--start requires --apply"
@@ -424,6 +433,14 @@ if [[ -f "$FOD_INI" ]]; then
   done < "$FOD_INI"
 fi
 if (( IN_PLACE )); then
+  # Zachowaj nazwe zmiennej z istniejacej instalacji, bez odczytu hasla do powloki.
+  if grep -q '^FOD_PG_PASSWORD=' "$ENV_FILE"; then
+    PASSWORD_YAML='      FOD_PG_PASSWORD: ${FOD_PG_PASSWORD:?set FOD_PG_PASSWORD in .env}'
+  elif grep -q '^POSTGRES_PASSWORD=' "$ENV_FILE"; then
+    PASSWORD_YAML='      FOD_PG_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}'
+  else
+    fail "Missing FOD_PG_PASSWORD or POSTGRES_PASSWORD in .env"
+  fi
   [[ "$ini_dbname" == "$PG_DATABASE" && "$ini_user" == "$PG_USER" ]] || fail "--pg-database/--pg-user do not match $FOD_INI"
   grep -Eq "^FOD_PG_DATABASE=['\"]?${PG_DATABASE}['\"]?$" "$ENV_FILE" || grep -Eq "^POSTGRES_DB=['\"]?${PG_DATABASE}['\"]?$" "$ENV_FILE" || fail "Database in .env does not match the requested database"
   grep -Eq "^FOD_PG_USER=['\"]?${PG_USER}['\"]?$" "$ENV_FILE" || grep -Eq "^POSTGRES_USER=['\"]?${PG_USER}['\"]?$" "$ENV_FILE" || fail "User in .env does not match the requested user"
@@ -495,7 +512,6 @@ if (( ! APPLY )); then
   info "DRY RUN: no files, containers, PostgreSQL instances, or mounts were changed."
   exit 0
 fi
-[[ -z "$PG_HOST" ]] || fail "--apply with remote PostgreSQL requires secure password storage. Only an existing local PostgreSQL container is supported"
 
 start_client() {
   systemctl enable fod-mount-propagation.service fod-compose.service >/dev/null || fail "Cannot enable FOD units"
@@ -589,7 +605,6 @@ if (( ! IN_PLACE )); then
   PASSWORD_YAML=
 else
   install -m 0666 /dev/null "$LOCK_BIND"
-  PASSWORD_YAML='      FOD_PG_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}'
 fi
 
 cat > "$OVERRIDE" <<EOF_OVERRIDE

@@ -92,6 +92,21 @@ grep -Fq "$TMP/mount-base/fod-3-5-28/" <<<"$output"
 cmp "$TMP/env.before" "$TMP/in-place/.env"
 cmp "$TMP/ini.before" "$TMP/in-place/fod.ini"
 
+# Bledne parametry musza zostac odrzucone przed uruchomieniem Dockera.
+reject_client_options() {
+  local expected=$1
+  shift
+  if PATH="$BIN:$PATH" "$ROOT/fod.install" install client "$@" >"$TMP/out" 2>&1; then
+    exit 1
+  fi
+  grep -Fq "$expected" "$TMP/out"
+}
+reject_client_options "Missing value" --pg-host --dry-run --apply
+reject_client_options "Choose either" --pg-container local --pg-host pg.example.test
+reject_client_options "planning only" --pg-host pg.example.test --apply
+reject_client_options "Invalid PostgreSQL port" --pg-port 18446744073709551617
+reject_client_options "Unsupported characters" --mount-dir '/srv/fod/$client'
+
 # An explicit remote PostgreSQL target is read-only and mocked.
 output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode docker --target "$TMP/remote-target" --mount-dir "$TMP/remote-mount" --pg-host pg.example.test --pg-user foduser)"
 grep -Fq 'DRY RUN:' <<<"$output"

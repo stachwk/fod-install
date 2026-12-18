@@ -25,6 +25,10 @@ sudo ./fod.install install client --target /opt/fod-client-readwrite-01 \
 
 A new client gets a unique mount path under `/srv/fod/mounts/fod/<project>/<session>`. Use `--mount-dir` to provide an exact unused path. The default target is `/opt/fod`. For an existing managed target, use `--in-place`. This preserves `.env`, `fod.ini`, and `compose.yaml` while creating a versioned client configuration.
 
+Client target and mount paths support ASCII letters, digits, dots, underscores, hyphens and slashes. For an in-place installation, the installer uses `FOD_PG_PASSWORD` from the existing environment file and recognizes the legacy `POSTGRES_PASSWORD` key when the client key is absent.
+
+Use `--pg-host` instead of `--pg-container` to preview a remote PostgreSQL configuration. This plan does not probe the database. Applying a client configuration requires a local PostgreSQL container.
+
 Add `--apply` to prepare files and inactive systemd units. Add `--start` with `--apply` to enable and start the client. The installer does not create or migrate an FOD schema.
 
 ```bash
