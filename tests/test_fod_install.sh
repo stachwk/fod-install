@@ -114,6 +114,11 @@ reject_client_options "planning only" --pg-host pg.example.test --apply
 reject_client_options "Invalid PostgreSQL port" --pg-port 18446744073709551617
 reject_client_options "Unsupported characters" --mount-dir '/srv/fod/$client'
 
+if PATH="$BIN:$PATH" "$ROOT/fod.install" install client --in-place --mode readonly --target "$TMP/in-place" >"$TMP/out" 2>&1; then
+  echo 'readonly in-place unexpectedly passed' >&2; exit 1
+fi
+grep -Fq -- '--mode is only supported for a new client target' "$TMP/out"
+
 # An explicit remote PostgreSQL target is read-only and mocked.
 output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode readwrite --target "$TMP/remote-target" --mount-dir "$TMP/remote-mount" --pg-host pg.example.test --pg-user foduser)"
 grep -Fq 'DRY RUN:' <<<"$output"

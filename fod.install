@@ -45,6 +45,7 @@ HELP
 }
 
 CLIENT_MODE=readwrite
+MODE_EXPLICIT=0
 VERSION=3.5.28
 TARGET=/opt/fod
 explicit_mount=0
@@ -107,7 +108,7 @@ while (($#)); do
     --mode|--version|--target|--mount-dir|--docs-dir|--pg-host|--pg-port|--pg-user|--pg-container|--pg-database|--pg-schema|--network)
       (($# >= 2)) && [[ -n "$2" && "$2" != --* && "$2" != -h ]] || fail "Missing value for $1"
       case "$1" in
-        --mode) [[ "$ACTION" == install && "$component" == client ]] || fail "--mode is only available for install client"; CLIENT_MODE=$2 ;; --version) VERSION=$2 ;; --target) TARGET=$2 ;;
+        --mode) [[ "$ACTION" == install && "$component" == client ]] || fail "--mode is only available for install client"; CLIENT_MODE=$2; MODE_EXPLICIT=1 ;; --version) VERSION=$2 ;; --target) TARGET=$2 ;;
         --mount-dir) explicit_mount=1; MOUNT=$2 ;; --docs-dir) DOCS_DIR=$2 ;;
         --pg-host) PG_HOST=$2 ;; --pg-port) PG_PORT=$2 ;; --pg-user) PG_USER=$2 ;;
         --pg-container) explicit_container=1; PG_CONTAINER=$2 ;; --pg-database) PG_DATABASE=$2 ;;
@@ -134,6 +135,7 @@ done
 TARGET_FINAL="$TARGET"
 if [[ "$ACTION" == configure && -z "$ACCESS" ]]; then fail "Select --allow-other or --no-allow-other"; fi
 if (( IN_PLACE )) && [[ -n "$ACCESS" ]]; then fail "Use configure client to change existing access"; fi
+if (( IN_PLACE && MODE_EXPLICIT )); then fail "--mode is only supported for a new client target, not --in-place"; fi
 (( ! DRY_RUN || ! APPLY )) || fail "--dry-run cannot be combined with --apply"
 case "$CLIENT_MODE" in
   readwrite|readonly) ;;
