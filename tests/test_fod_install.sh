@@ -57,7 +57,7 @@ grep -Fq 'fod.install uninstall' <<<"$help"
 if PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall --start --apply >"$TMP/out" 2>&1; then
   echo 'unsupported uninstall options unexpectedly passed' >&2; exit 1
 fi
-grep -Fq 'uninstall nie obsługuje' "$TMP/out"
+grep -Fq 'uninstall does not support' "$TMP/out"
 grep -Fq "mount=$TMP/new-mount " <<<"$output"
 client_mount() {
   PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$1" --pg-database "$2" |
@@ -70,7 +70,7 @@ first="$(client_mount "$TMP/a/client-01" demo)"
 [[ "$first" != "$(client_mount "$TMP/a/client-01" other)" ]]
 [[ "$first" != "$(client_mount "$TMP/b/client-01" demo)" ]]
 if PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$TMP/client" --mount-dir "$TMP/a" >"$TMP/out" 2>&1; then exit 1; fi
-grep -Fq 'Mountpoint już istnieje' "$TMP/out"
+grep -Fq 'Mountpoint already exists' "$TMP/out"
 
 # The bundled healthcheck must let Compose interpolate the configured FSNAME
 # at container runtime and verify the actual kernel FUSE type/source.
@@ -105,7 +105,7 @@ printf '\n# tampered\n' >>"$TMP/docs/installer/templates/docker/3.5.28/compose.y
 if PATH="$BIN:$PATH" "$ROOT/fod.install" --docs-dir "$TMP/docs" --target "$TMP/bad-doc-target" --mount-dir "$TMP/bad-doc-mount" >"$TMP/out" 2>&1; then
   echo 'tampered docs unexpectedly passed' >&2; exit 1
 fi
-grep -Fq 'Niepoprawny SHA-256 compose.yaml' "$TMP/out"
+grep -Fq 'Invalid SHA-256 for compose.yaml' "$TMP/out"
 
 # Unsupported versions and absent native artifacts fail closed.
 if PATH="$BIN:$PATH" "$ROOT/fod.install" --version 3.5.26 --target "$TMP/old-target" --mount-dir "$TMP/old-mount" >"$TMP/out" 2>&1; then
@@ -114,7 +114,7 @@ fi
 if PATH="$BIN:$PATH" "$ROOT/fod.install" --mode native --target "$TMP/native-target" --mount-dir "$TMP/native-mount" >"$TMP/out" 2>&1; then
   echo 'missing native artifact unexpectedly passed' >&2; exit 1
 fi
-grep -Fq 'Brak opublikowanego, zweryfikowanego pakietu natywnego' "$TMP/out"
+grep -Fq 'No published, verified native FOD' "$TMP/out"
 
 # Existing paths are rejected before any database or Docker probe, and no
 # active FUSE mount is ever unmounted.
@@ -128,7 +128,7 @@ mkdir "$TMP/existing"
 if PATH="$BIN:$PATH" "$ROOT/fod.install" --target "$TMP/existing" --mount-dir "$TMP/other" --pg-host pg.example.test --pg-user foduser >"$TMP/out" 2>&1; then
   echo 'existing target unexpectedly passed' >&2; exit 1
 fi
-grep -Fq 'Istnieje target' "$TMP/out"
+grep -Fq 'Target exists' "$TMP/out"
 [[ ! -s "$LOG" ]]
 if grep -R -E 'umount[[:space:]]+(-[lf][[:space:]]+)?' "$ROOT/fod.install"; then
   echo 'installer contains an unmount command' >&2; exit 1
@@ -198,7 +198,7 @@ for mock_state in running exited; do
     [[ -f "$fixture/compose.override.yaml" ]]
   else
     [[ ! -s "$LOG" ]]
-    if (( EUID )); then grep -q 'wymaga root' "$TMP/out"
+    if (( EUID )); then grep -q 'requires root' "$TMP/out"
     else [[ "$mock_state" == running ]] && grep -q 'zatrzymaj klienta' "$TMP/out" || exit 1
     fi
   fi
@@ -228,7 +228,7 @@ for bad in members=1 network_driver=overlay; do
   grep -Fq 'jest zajęta' "$TMP/out"
 done
 PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall pg --target "$TMP/pg" >"$TMP/out"
-grep -Fq 'Brak kontenera do usunięcia' "$TMP/out"
+grep -Fq 'Nothing to remove' "$TMP/out"
 output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg")"
 grep -Fq 'PostgreSQL 18.7 (32 KiB)' <<<"$output"
 [[ ! -e "$TMP/pg" ]]
@@ -256,7 +256,7 @@ MOCK
   : > "$LOG"
   if occupied=fod-pg-primary-1 PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg" --apply >"$TMP/out" 2>&1; then exit 1; fi
   [[ ! -e "$TMP/pg" ]]
-  grep -Fq 'już istnieje' "$TMP/out"
+  grep -Fq 'already exists' "$TMP/out"
   PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg" --apply --start >"$TMP/out"
   grep -Fq 'block_size=32768' "$TMP/out"
   [[ "$(stat -c %a "$TMP/pg/.env")" == 600 ]]
