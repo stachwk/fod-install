@@ -12,7 +12,7 @@ cd ~/git/fod-install
 ./fod.install --help
 ```
 
-The default client version is FOD 3.5.28. Version 3.5.27 is also available. The installer does not install a native package. `--mode native` exits with an error because no verified native package is published here.
+The default client version is FOD 3.5.28. Version 3.5.27 is also available. The installer is Docker-only. Client mode defaults to `readwrite`; use `--mode readonly` for a client that rejects filesystem writes. `--mode native` remains unsupported.
 
 ## Install an FOD client
 
@@ -38,6 +38,19 @@ sudo ./fod.install status --target /opt/fod-client-readwrite-01
 ```
 
 `status` reports a managed client deployment. It does not report a standalone PostgreSQL installation.
+
+## Client mode
+
+New clients are read/write by default. To create a client that exposes FOD only for reads:
+
+```bash
+sudo ./fod.install install client --mode readonly --apply --start
+```
+
+`readonly` writes `force_read_only = true` to the generated `fod.ini`; the default
+`readwrite` writes `force_read_only = false`. This affects only the FOD client and
+does not make PostgreSQL read-only. Verify a readonly deployment by checking that
+a normal file creation attempt on the mounted FOD path fails.
 
 ## Local user access
 

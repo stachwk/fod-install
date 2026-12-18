@@ -42,10 +42,13 @@ export CALL_LOG="$LOG"
 
 # Default Docker plan needs only bundled files and does not probe the host DB,
 # even when Docker is present. It also works without Git and Cargo.
-output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode docker --target "$TMP/new-target" --mount-dir "$TMP/new-mount")"
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --target "$TMP/new-target" --mount-dir "$TMP/new-mount")"
 grep -Fq 'TEMPLATE: PASS' <<<"$output"
 grep -Fq 'DRY RUN:' <<<"$output"
+grep -Fq 'mode=readwrite' <<<"$output"
 grep -Fq 'allow_other=false' <<<"$output"
+readonly_output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install client --mode readonly --target "$TMP/readonly-target" --mount-dir "$TMP/readonly-mount")"
+grep -Fq 'mode=readonly' <<<"$readonly_output"
 output_access="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$TMP/new-target" --mount-dir "$TMP/new-mount" --allow-other)"
 grep -Fq 'allow_other=true' <<<"$output_access"
 if "$ROOT/fod.install" install pg --allow-other >"$TMP/out" 2>&1; then exit 1; fi
@@ -112,9 +115,9 @@ reject_client_options "Invalid PostgreSQL port" --pg-port 18446744073709551617
 reject_client_options "Unsupported characters" --mount-dir '/srv/fod/$client'
 
 # An explicit remote PostgreSQL target is read-only and mocked.
-output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode docker --target "$TMP/remote-target" --mount-dir "$TMP/remote-mount" --pg-host pg.example.test --pg-user foduser)"
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode readwrite --target "$TMP/remote-target" --mount-dir "$TMP/remote-mount" --pg-host pg.example.test --pg-user foduser)"
 grep -Fq 'DRY RUN:' <<<"$output"
-output="$(PSQL_MODE=fail PATH="$BIN:$PATH" "$ROOT/fod.install" --mode docker --target "$TMP/unavailable-target" --mount-dir "$TMP/unavailable-mount" --pg-host pg.example.test --pg-user foduser)"
+output="$(PSQL_MODE=fail PATH="$BIN:$PATH" "$ROOT/fod.install" --mode readwrite --target "$TMP/unavailable-target" --mount-dir "$TMP/unavailable-mount" --pg-host pg.example.test --pg-user foduser)"
 [[ ! -e "$TMP/unavailable-target" && ! -e "$TMP/unavailable-mount" ]]
 
 # User-supplied docs are subject to the same pinned manifest and file hashes.
