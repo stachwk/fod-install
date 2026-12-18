@@ -45,6 +45,10 @@ export CALL_LOG="$LOG"
 output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode docker --target "$TMP/new-target" --mount-dir "$TMP/new-mount")"
 grep -Fq 'TEMPLATE: PASS' <<<"$output"
 grep -Fq 'DRY RUN:' <<<"$output"
+grep -Fq 'allow_other=false' <<<"$output"
+output_access="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$TMP/new-target" --mount-dir "$TMP/new-mount" --allow-other)"
+grep -Fq 'allow_other=true' <<<"$output_access"
+if "$ROOT/fod.install" install pg --allow-other >"$TMP/out" 2>&1; then exit 1; fi
 ! grep -Eq '^(docker|psql|git|cargo) ' "$LOG"
 
 grep -Fq 'IMAGE: PLAN (ghcr.io/stachwk/fod-client:3.5.28@sha256:328fafa639fbf23e887722ebce85fc9941ea2910cf969ae46b00fbd6a4c94f59)' <<<"$output"
@@ -171,6 +175,10 @@ case "$*" in
   *FragmentPath*) echo "$FOD_INSTALL_SYSTEMD_DIR/${!#}" ;;
   *NeedDaemonReload*) echo no ;;
   *ActiveState*) echo "${unit_state:-inactive}" ;;
+  'start fod-compose.service')
+    echo "$*" >> "$CALL_LOG"
+    rm -f "$fixture/stopped"
+    echo "2 1 0:7 / ${fixture%/*}/demo rw shared:2 - fuse fod:demo:0123456789abcdef rw" >> "${fixture%/*}/mountinfo" ;;
   show*) ;;
   *) echo "$*" >> "$CALL_LOG" ;;
 esac
@@ -181,7 +189,11 @@ case "$*" in
   ps*) echo "${existing_client:-}" ;;
   *'.Id'*) printf '%064d\n' 1 ;;
   *working_dir*) echo "$fixture|demo|fod|${fixture%/*}/demo" ;;
-  *Config.Env*) echo FOD_FUSE_FSNAME=fod:demo:0123456789abcdef ;;
+  compose*) exit 0 ;;
+  *Config.Env*)
+    echo FOD_FUSE_FSNAME=fod:demo:0123456789abcdef
+    sed -n 's/^      FOD_ALLOW_OTHER: "\(.*\)"$/FOD_ALLOW_OTHER=\1/p' "$fixture/compose.override.yaml" ;;
+  *State.Health*) echo 'running|healthy' ;;
   *session.lock*) echo "$fixture/fod-mount-session.lock" ;;
   *State.Status*) if [[ -f "$fixture/stopped" ]]; then echo exited; else echo "$mock_state"; fi ;;
   'stop --signal SIGTERM --timeout -1 '*)
@@ -197,6 +209,36 @@ sed "s|/proc/self/mountinfo|$TMP/mountinfo|g" "$ROOT/fod.install" > "$TMP/status
 echo "1 0 8:1 $TMP/demo $TMP/demo rw shared:1 - ext4 /dev/test rw" > "$TMP/mountinfo"
 output="$(PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture")"
 grep -Fq 'STATUS: PREPARED' <<<"$output"
+# Sprawdz zmiane uprawnien i powrot do ustawienia domyslnego na atrapach.
+(
+  export PATH="$BIN:$PATH" FOD_INSTALL_SYSTEMD_DIR="$TMP/access-units"
+  cp -a "$TMP/units" "$FOD_INSTALL_SYSTEMD_DIR"
+  file="$FOD_INSTALL_SYSTEMD_DIR/fod-compose.service"
+  sed -n 's/^ExecStop=/ExecStart=/;s/ stop -t 30 fod$/ up -d --no-deps fod/p' "$file" > "$TMP/access-start"
+  cat "$TMP/access-start" >> "$file"
+  mkdir "$TMP/demo"
+  touch "$fixture/.env" "$fixture/compose.yaml"
+  echo "        source: $fixture/fod-mount-session.lock" >> "$fixture/compose.override.yaml"
+  printf '[fod]\nallow_other = false\n' > "$fixture/fod.ini"
+  config=(bash "$TMP/status.sh" configure client --target "$fixture")
+  "${config[@]}" --allow-other --dry-run >"$TMP/out"
+  grep -Fxq 'allow_other = false' "$fixture/fod.ini"
+  if "${config[@]}" --allow-other --no-allow-other >"$TMP/out" 2>&1; then exit 1; fi
+  if (( EUID == 0 )); then
+    export existing_client=fod-client-0123456789abcdef mock_state=running unit_state=active
+    echo "2 1 0:7 / $TMP/demo rw shared:2 - fuse fod:demo:0123456789abcdef rw" >> "$TMP/mountinfo"
+    "${config[@]}" --allow-other --apply >"$TMP/out"
+    grep -Fxq 'allow_other = true' "$fixture/fod.ini"
+    grep -Fxq '      FOD_ALLOW_OTHER: "true"' "$fixture/compose.override.yaml"
+    "${config[@]}" --allow-other --apply >"$TMP/out"
+    grep -Fq 'already configured' "$TMP/out"
+    "${config[@]}" --no-allow-other --apply >"$TMP/out"
+    grep -Fxq 'allow_other = false' "$fixture/fod.ini"
+    [[ "$(grep -Fxc 'start fod-compose.service' "$LOG")" == 2 ]]
+    sed -i '2,$d' "$TMP/mountinfo"
+    : > "$LOG"
+  fi
+)
 # Usuwanie osieroconych jednostek sprawdzamy tylko w katalogu tymczasowym.
 (
   export PATH="$BIN:$PATH" FOD_INSTALL_SYSTEMD_DIR="$TMP/orphans"

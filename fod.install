@@ -16,7 +16,8 @@ Usage:
       [--target DIR] [--mount-dir DIR] [--in-place]
       [--pg-container NAME | --pg-host HOST --pg-port PORT --pg-user USER]
       [--pg-database NAME] [--pg-schema NAME] [--network NAME]
-      [--apply] [--start] [--docs-dir DIR]
+      [--allow-other] [--apply] [--start] [--docs-dir DIR]
+  fod.install configure client (--allow-other | --no-allow-other) [--target DIR] [--dry-run | --apply]
   fod.install uninstall [client|fod] [--stop] [--target DIR] [--mount-dir DIR] [--dry-run | --apply]
   fod.install uninstall client --orphaned-units [--target DIR] [--dry-run | --apply]
   fod.install uninstall pg [--target DIR] [--pg-container NAME] [--dry-run | --apply]
@@ -24,7 +25,8 @@ Usage:
       Reports service, container, and mount state without making changes.
 
 init pg initializes an empty managed database immediately. Use --dry-run to check only.
-Install and uninstall print a plan without --apply. Bare install means install client.
+Install, configure and uninstall print a plan without --apply. Bare install means install client.
+--allow-other admits other local users subject to file permissions. Changing a live client remounts it.
 install pg creates a new PostgreSQL 18.7 server (32 KiB) in /opt/fod-pg.
 --apply creates the container. Add --start to start it. This command does not initialize an FOD schema.
 --repair-permissions retries a stopped, failed first start with empty PostgreSQL directories only.
@@ -65,7 +67,9 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 SYSTEMD_DIR="${FOD_INSTALL_SYSTEMD_DIR:-/etc/systemd/system}"
 LOCK_FILE="${FOD_INSTALL_LOCK_FILE:-/run/lock/fod.install.lock}"
 DRY_RUN=0
-case "${1:-}" in install|uninstall|status|init) ACTION=$1; shift ;; esac
+ACCESS=
+case "${1:-}" in install|uninstall|status|init|configure) ACTION=$1; shift ;; esac
+if [[ "$ACTION" == configure && "${1:-}" != client ]]; then fail "Usage: fod.install configure client --allow-other|--no-allow-other [--apply]"; fi
 if [[ "$ACTION" == init && "${1:-}" != pg ]]; then fail "Usage: fod.install init pg [--dry-run]"; fi
 component=client
 STOP=0
@@ -77,7 +81,12 @@ if [[ "$ACTION" != status ]]; then
   esac
 fi
 while (($#)); do
-  if [[ "$ACTION" == init ]]; then
+  if [[ "$ACTION" == configure ]]; then
+    case "$1" in
+      --target|--allow-other|--no-allow-other|--apply|--dry-run|--help|-h) ;;
+      *) fail "Option unavailable for configure client: $1" ;;
+    esac
+  elif [[ "$ACTION" == init ]]; then
     case "$1" in
       --target|--pg-container|--network|--pg-database|--pg-user|--dry-run|--help|-h) ;;
       *) fail "Option unavailable for init pg: $1" ;;
@@ -106,6 +115,11 @@ while (($#)); do
       esac
       shift 2 ;;
     --in-place) IN_PLACE=1; shift ;;
+    --allow-other|--no-allow-other)
+      [[ "$ACTION" == configure || "$ACTION" == install ]] || fail "Access options require install or configure client"
+      [[ -z "$ACCESS" ]] || fail "Select only one access mode"
+      if [[ "$1" == --allow-other ]]; then ACCESS=true; else ACCESS=false; fi
+      shift ;;
     --apply) APPLY=1; shift ;;
     --stop) [[ "$ACTION" == uninstall ]] || fail "--stop is only available for uninstall client"; STOP=1; shift ;;
     --orphaned-units) [[ "$ACTION" == uninstall ]] || fail "Only uninstall client supports --orphaned-units"; ORPHANED=1; shift ;;
@@ -118,6 +132,8 @@ while (($#)); do
 done
 
 TARGET_FINAL="$TARGET"
+if [[ "$ACTION" == configure && -z "$ACCESS" ]]; then fail "Select --allow-other or --no-allow-other"; fi
+if (( IN_PLACE )) && [[ -n "$ACCESS" ]]; then fail "Use configure client to change existing access"; fi
 (( ! DRY_RUN || ! APPLY )) || fail "--dry-run cannot be combined with --apply"
 case "$MODE" in docker|native) ;; *) fail "Unknown mode: $MODE" ;; esac
 [[ "$TARGET" == /* && "$MOUNT" == /* && "$TARGET" != / && "$MOUNT" != / && "$TARGET" != "$MOUNT" ]] || fail "Target and mount must be different absolute paths"
@@ -463,6 +479,121 @@ mount_state() {
     }' /proc/self/mountinfo
 }
 
+verify_client_identity() {
+  id="$(docker inspect --type container -f '{{.Id}}' "$name")" || fail "Client container is missing"
+  [[ "$id" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid container ID"
+  identity="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{range .Mounts}}{{if eq .Destination "/mnt/fod"}}{{.Source}}{{end}}{{end}}' "$id")"
+  [[ "$identity" == "$TARGET|$project|fod|$path" ]] || fail "Container belongs to a different installation"
+  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | grep -Fx "FOD_FUSE_FSNAME=$fs" >/dev/null || fail "FUSE session mismatch"
+}
+
+# Zmieniamy tylko ustawienia klienta. Zachowujemy projekt, obraz, blokade i sesje FUSE.
+configure_client() {
+  local ini="$TARGET/fod.ini" active layer tmp current mode lock running=0
+  if (( APPLY )); then
+    (( EUID == 0 )) || fail "configure --apply requires root"
+    exec 8>"$LOCK_FILE" || fail "Cannot open installer lock"
+    flock -n 8 || fail "Another FOD installation is in progress"
+  fi
+  read_installation
+  lock="$TARGET/fod-mount-session.lock"
+  if [[ "${override##*/}" =~ ^compose-([0-9.]+)\.override\.yaml$ ]]; then
+    lock="$TARGET/runtime/fod-mount-session-${BASH_REMATCH[1]}.lock"
+  fi
+  [[ -f "$lock" && ! -L "$lock" ]] && grep -Fxq "        source: $lock" "$override" || fail "Unknown client lock"
+  [[ -f "$ini" && ! -L "$ini" && -f "$TARGET/compose.yaml" && -f "$TARGET/.env" ]] || fail "Missing client configuration"
+  [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod" ]] || fail "Unknown client start command"
+  active="$(systemctl show --value -p ActiveState fod-compose.service)" || fail "Cannot read service state"
+  layer="$(mount_state)" || fail "Cannot inspect mount"
+  current="$(docker ps -a --filter "name=^/${name}$" --format '{{.Names}}')" || fail "Docker unavailable"
+  if [[ -n "$current" ]]; then
+    verify_client_identity
+    [[ "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/fod/mount-session.lock"}}{{.Source}}{{end}}{{end}}' "$id")" == "$lock" ]] || fail "Client lock mismatch"
+    mode="$(docker inspect -f '{{.State.Status}}' "$id")" || fail "Cannot read client state"
+    if [[ "$mode" == running && "$active" == active && "$layer" == fuse ]]; then
+      running=1
+    elif [[ "$mode" != exited ]]; then
+      fail "Unexpected client state: $mode service=$active mount=$layer"
+    fi
+  fi
+  if (( ! running )); then
+    [[ "$active" == inactive && "$layer" == bind ]] || fail "Expected an inactive prepared client with a single bind mount"
+  fi
+  info "CONFIGURE: target=$TARGET session=$fs allow_other=$ACCESS remount=$running"
+  (( APPLY )) || { info "DRY RUN: no changes"; return 0; }
+  umask 077
+  tmp="$(mktemp -d "$TARGET/.access.XXXXXXXX")" || fail "Cannot prepare backup"
+  cp -p "$ini" "$tmp/fod.ini" && cp -p "$override" "$tmp/override.yaml" || fail "Cannot back up client settings"
+  # Odrzuc powtorzone klucze i nietypowe sekcje zamiast modyfikowac je w ciemno.
+  awk -v value="$ACCESS" '
+    /^[[:space:]]*\[/ {fod=($0 ~ /^[[:space:]]*\[fod\][[:space:]]*$/); if(fod) sections++}
+    fod && /^[[:space:]]*allow_other[[:space:]]*=/ {seen++; next}
+    {print}
+    fod && /^[[:space:]]*\[/ {print "allow_other = " value}
+    END {if(sections!=1 || seen>1) exit 1}
+  ' "$ini" > "$tmp/new.ini" || fail "Ambiguous [fod] section"
+  awk -v value="$ACCESS" '
+    /^      FOD_ALLOW_OTHER:/ {seen++; next}
+    {print}
+    /^      FOD_FUSE_FSNAME:/ {anchors++; print "      FOD_ALLOW_OTHER: \"" value "\""}
+    END {if(anchors!=1 || seen>1) exit 1}
+  ' "$override" > "$tmp/new.yaml" || fail "Unexpected Compose environment"
+  if cmp -s "$ini" "$tmp/new.ini" && cmp -s "$override" "$tmp/new.yaml"; then
+    rm -- "$tmp/"{new.ini,new.yaml,fod.ini,override.yaml} && rmdir "$tmp"
+    info "Access already configured"
+    return 0
+  fi
+  docker compose --env-file "$TARGET/.env" -p "$project" -f "$TARGET/compose.yaml" -f "$tmp/new.yaml" config --quiet || fail "Invalid Compose configuration"
+  info "Backup: $tmp"
+  if (( running )); then
+    # SIGTERM bez wymuszonego SIGKILL. Poczekaj na zwolnienie montowania przez FUSE.
+    timeout 40 docker stop --signal SIGTERM --timeout -1 "$id" >/dev/null || fail "Client shutdown not confirmed"
+    systemctl stop fod-compose.service || fail "Cannot stop client unit"
+  fi
+  exec 9<"$lock" && flock -n 9 || fail "Client session is still locked"
+  [[ "$(mount_state)" == bind && -z "$(find "$path" -mindepth 1 -maxdepth 1 -print -quit || echo error)" ]] || fail "Expected empty shared bind after shutdown"
+  mv -f "$tmp/new.ini" "$ini" || fail "Cannot publish INI. Backup: $tmp"
+  if ! mv -f "$tmp/new.yaml" "$override"; then
+    cp -p "$tmp/fod.ini" "$ini"
+    fail "Cannot publish Compose override. Backup: $tmp"
+  fi
+  exec 9<&-
+  if (( running )); then
+    if ! restart_configured_client; then
+      # Nie nadpisuj konfiguracji pod aktywnym klientem po niejednoznacznym starcie.
+      if [[ "$(mount_state)" == bind && "$(systemctl show --value -p ActiveState fod-compose.service)" == failed ]]; then
+        cp -p "$tmp/fod.ini" "$ini" && cp -p "$tmp/override.yaml" "$override" || fail "Restore failed. Backup: $tmp"
+        systemctl start fod-compose.service || fail "Previous settings restored, restart failed"
+        fail "New configuration failed. Previous configuration restored"
+      fi
+      fail "Could not verify remount. Inspect status and backup $tmp"
+    fi
+  fi
+  info "CONFIGURE: PASS allow_other=$ACCESS"
+}
+
+restart_configured_client() {
+  local state
+  systemctl start fod-compose.service || return 1
+  for _ in {1..60}; do
+    state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$name")" || return 1
+    case "$state" in
+      running\|healthy)
+        [[ "$(mount_state)" == fuse ]] || return 1
+        docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$name" | grep -Fx "FOD_ALLOW_OTHER=$ACCESS" >/dev/null
+        return $? ;;
+      running\|starting) sleep 2 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
+if [[ "$ACTION" == configure ]]; then
+  configure_client
+  exit 0
+fi
+
 if [[ "$ACTION" == status ]]; then
   (( ! APPLY && ! START && ! IN_PLACE )) || fail "status is read-only"
   read_installation
@@ -496,11 +627,7 @@ if [[ "$ACTION" == uninstall ]]; then
   fi
   info "UNINSTALL PLAN: target=$TARGET"
   read_installation
-  id="$(docker inspect --type container -f '{{.Id}}' "$name")" || fail "Client container is missing"
-  [[ "$id" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid container ID"
-  identity="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{range .Mounts}}{{if eq .Destination "/mnt/fod"}}{{.Source}}{{end}}{{end}}' "$id")"
-  [[ "$identity" == "$TARGET|$project|fod|$path" ]] || fail "Container belongs to a different installation"
-  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | grep -Fx "FOD_FUSE_FSNAME=$fs" >/dev/null || fail "FUSE session mismatch"
+  verify_client_identity
   info "Client $name uses session $fs at $path. Uninstall will remove the container and both FOD units while preserving configuration, the bind mount, and PostgreSQL."
   (( APPLY )) || exit 0
   lock="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/fod/mount-session.lock"}}{{.Source}}{{end}}{{end}}' "$id")"
@@ -690,7 +817,7 @@ if (( IN_PLACE )); then
 fi
 
 if (( ! APPLY )); then
-  info "PLAN: target=$TARGET mount=$MOUNT project=$PROJECT network=$NETWORK"
+  info "PLAN: target=$TARGET mount=$MOUNT project=$PROJECT network=$NETWORK allow_other=${ACCESS:-false}"
   info "DRY RUN: no files, containers, PostgreSQL instances, or mounts were changed."
   exit 0
 fi
@@ -774,8 +901,8 @@ if (( ! IN_PLACE )); then
   install -m 0600 /dev/null "$staging/.env"
   app_password="$(docker exec "$PG_CONTAINER" sh -c 'printf %s "$POSTGRES_PASSWORD"' 2>/dev/null)" || fail "Cannot read the password from the PostgreSQL container"
   [[ -n "$app_password" && "$app_password" != *$'\n'* ]] || fail "PostgreSQL password is empty or invalid"
-  printf '[database]\nhost = %s\nport = %s\ndbname = %s\nuser = %s\n\n[fod]\nenv_first_than_ini = true\nrole = auto\npg_endpoint_routing_enabled = false\npg_runtime_failover_enabled = false\npg_replica_read_routing_enabled = false\nallow_other = false\n' \
-    "${PG_HOST:-primary}" "$PG_PORT" "$PG_DATABASE" "$PG_USER" > "$staging/fod.ini"
+  printf '[database]\nhost = %s\nport = %s\ndbname = %s\nuser = %s\n\n[fod]\nenv_first_than_ini = true\nrole = auto\npg_endpoint_routing_enabled = false\npg_runtime_failover_enabled = false\npg_replica_read_routing_enabled = false\nallow_other = %s\n' \
+    "${PG_HOST:-primary}" "$PG_PORT" "$PG_DATABASE" "$PG_USER" "${ACCESS:-false}" > "$staging/fod.ini"
   escaped_password=${app_password//\\/\\\\}; escaped_password=${escaped_password//\'/\\\'}
   printf "FOD_CLIENT_IMAGE=%s\nFOD_CONTAINER_NAME=%s\nFOD_DOCKER_NETWORK=%s\nFOD_PG_HOST=%s\nFOD_PG_PORT=%s\nFOD_PG_DATABASE=%s\nFOD_PG_USER=%s\nFOD_PG_PASSWORD='%s'\nFOD_MOUNT_DIR=%s\nFOD_FUSE_FSNAME=%s\n" \
     "$IMAGE_REF" "$CONTAINER_NAME" "$NETWORK" "${PG_HOST:-primary}" "$PG_PORT" "$PG_DATABASE" "$PG_USER" "$escaped_password" "$MOUNT" "$FSNAME" > "$staging/.env"
@@ -789,6 +916,8 @@ else
   install -m 0666 /dev/null "$LOCK_BIND"
 fi
 
+ACCESS_YAML=
+if (( ! IN_PLACE )); then ACCESS_YAML="      FOD_ALLOW_OTHER: \"${ACCESS:-false}\""; fi
 cat > "$OVERRIDE" <<EOF_OVERRIDE
 services:
   fod:
@@ -798,6 +927,7 @@ services:
     environment:
       FOD_CONFIG: /etc/fod/fod.ini
       FOD_FUSE_FSNAME: "${FSNAME}"
+${ACCESS_YAML}
       FOD_MOUNT_SESSION_LOCK: /run/fod/mount-session.lock
       FOD_PG_HOST: "${PG_HOST:-primary}"
       FOD_PG_PORT: "${PG_PORT}"

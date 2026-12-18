@@ -39,6 +39,35 @@ sudo ./fod.install status --target /opt/fod-client-readwrite-01
 
 `status` reports a managed client deployment. It does not report a standalone PostgreSQL installation.
 
+## Local user access
+
+The default client restricts access to root and the mount owner. For a new
+client, add `--allow-other` to `install client` to admit other local users.
+File and directory permissions still apply. A root-owned directory with mode
+0755 permits listing and traversal but only its owner can create files there.
+
+For an existing managed client, use its original target (default `/opt/fod`).
+Finish writes and close open files first. Applying a change briefly interrupts
+access to a running mount. PostgreSQL stays online.
+
+```bash
+sudo ./fod.install configure client --allow-other --dry-run
+sudo ./fod.install configure client --allow-other --apply
+sudo ./fod.install status
+```
+
+The installer backs up the INI and Compose override under the target,
+sets `allow_other` and `FOD_ALLOW_OTHER`, and restarts only a previously
+running client. A prepared client stays stopped. Verify access as an ordinary
+user with `ls -ld` and `df -Ph` on the mount path reported by status.
+The kernel mount options alone do not identify the FOD session access policy.
+
+To restore owner/root access, run
+
+```bash
+sudo ./fod.install configure client --no-allow-other --apply
+```
+
 ## Install PostgreSQL
 
 `install pg` creates a separate PostgreSQL 18.7 server built with 32 KiB database pages. Defaults are `/opt/fod-pg`, container `fod-pg-primary-1`, and network `fod-pg-network`. The installer generates a password and stores credentials in `/opt/fod-pg/.env` with owner-only permissions. Persistent data is stored in `/opt/fod-pg/data`.
