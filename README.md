@@ -50,6 +50,8 @@ sudo ./fod.install install pg
 sudo ./fod.install install pg --apply --start
 ```
 
+If you ran `install pg --apply` without `--start`, repeat the command with the same settings and add `--start`. The installer checks the container in `created` state, its image, network, data directory and credentials before starting it. It refuses to reuse a nonempty data directory. A successful block size check confirms PostgreSQL readiness only. Initialize the FOD schema once on a new, empty database before installing the client.
+
 ## Status and removal
 
 Client status and uninstall require a managed client deployment. Start with a dry run to confirm the selected target and session.

@@ -254,10 +254,18 @@ if (( EUID == 0 )); then
 echo "$1" >> "$CALL_LOG"
 case "$1" in
   ps) echo "${occupied:-}" ;;
+  inspect)
+    case "$*" in
+      *'.Config.Env'*) cat "$pg_fixture/.env" ;;
+      *'.HostConfig.NetworkMode'*)
+        printf '/fod-pg-primary-1|%s|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|%064d|1|bind|%s/data|/var/lib/postgresql\n' "$pg_state" 1 "$pg_fixture" ;;
+      *) printf '%064d\n' 2 ;;
+    esac ;;
   network)
     case "$2" in
       ls) echo fod-pg-network ;;
       inspect)
+        if [[ "$4" == '{{.Id}}' ]]; then printf '%064d\n' 1; exit 0; fi
         if [[ "$*" == *'.Id'* ]]; then printf '%064d|fod-pg-network|bridge|local|0|||\n' 1
         else echo 0; fi ;;
       *) exit 99 ;;
@@ -278,6 +286,20 @@ MOCK
   grep -Eq '^POSTGRES_PASSWORD=[a-f0-9]{64}$' "$TMP/pg/.env"
   grep -Fxq create "$LOG"
   grep -Fxq start "$LOG"
+  # Wznowienie korzysta z istniejacego kontenera i zachowuje dane logowania.
+  (
+    export occupied=fod-pg-primary-1 pg_fixture="$TMP/pg" PATH="$BIN:$PATH"
+    cp "$pg_fixture/.env" "$TMP/pg-before"
+    : > "$LOG"
+    pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"
+    grep -Fxq start "$LOG"
+    if grep -Eq '^(create|pull|rm)$' "$LOG"; then exit 1; fi
+    cmp "$TMP/pg-before" "$pg_fixture/.env"
+    : > "$LOG"
+    if pg_state=exited "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"; then exit 1; fi
+    if pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --pg-user other --apply --start >"$TMP/out"; then exit 1; fi
+    if grep -Fxq start "$LOG"; then exit 1; fi
+  )
   cat > "$BIN/docker" <<'MOCK'
 #!/bin/bash
 case "$*" in

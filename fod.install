@@ -154,13 +154,50 @@ if [[ "$component" == pg ]]; then
     exit 0
   fi
   info "PLAN: PostgreSQL 18.7 (32 KiB) target=$TARGET container=$PG_CONTAINER network=$NETWORK database=$PG_DATABASE user=$PG_USER"
-  info "Creates a new PostgreSQL server without an FOD schema. Requires an unused container name, a new directory, and an empty or installer-owned fod-pg-network. Existing volumes are never attached."
+  info "Creates a new PostgreSQL server without an FOD schema. Use --apply --start to resume a matching container in created state. Existing volumes are never attached."
   if (( APPLY )); then
     (( EUID == 0 )) || fail "--apply requires root"
     exec 8>"$LOCK_FILE" || fail "Cannot open installer lock"
     flock -n 8 || fail "Another FOD installation is in progress"
   fi
   names="$(docker ps -a --format '{{.Names}}')" || fail "Docker is unavailable"
+  pg_check='PGPASSWORD="$POSTGRES_PASSWORD" /opt/postgresql-custom/bin/psql -Xw -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "SHOW block_size" | grep -Fxq 32768'
+  start_pg() {
+    docker start "$pg_id" >/dev/null || fail "Cannot start $PG_CONTAINER"
+    docker exec "$pg_id" /opt/postgresql-custom/bin/pg_config --configure | grep -F -- '--with-blocksize=32' >/dev/null || fail "PostgreSQL build does not use 32 KiB pages"
+    for _ in {1..60}; do
+      if docker exec "$pg_id" sh -c "$pg_check" 2>/dev/null; then
+        info "POSTGRESQL: PASS block_size=32768. Check the FOD schema before installing the client."
+        exit 0
+      fi
+      sleep 2
+    done
+    fail "PostgreSQL 32 KiB readiness was not confirmed"
+  }
+
+  # Wznow tylko pierwszy start. Uzyj stalego ID, aby nie uruchomic innego kontenera o tej samej nazwie.
+  if (( APPLY && START )) && grep -Fxq "$PG_CONTAINER" <<<"$names"; then
+    pg_id="$(docker inspect --type container -f '{{.Id}}' "$PG_CONTAINER")" || fail "Cannot identify PostgreSQL container"
+    [[ "$pg_id" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid PostgreSQL container ID"
+    net_id="$(docker network inspect -f '{{.Id}}' "$NETWORK")" || fail "Cannot verify PostgreSQL network"
+    [[ "$net_id" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid PostgreSQL network ID"
+    identity="$(docker inspect -f '{{.Name}}|{{.State.Status}}|{{.Config.Image}}|{{.HostConfig.NetworkMode}}|{{len .Mounts}}|{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}{{end}}' "$pg_id")" || fail "Cannot inspect PostgreSQL container"
+    [[ "$identity" == "/$PG_CONTAINER|created|$pg_image|$net_id|1|bind|$TARGET/data|/var/lib/postgresql" ]] ||
+      fail "Container already exists. Only a matching install pg container in created state can be started"
+    [[ -d "$TARGET/data" && ! -L "$TARGET/data" && -f "$TARGET/.env" && ! -L "$TARGET/.env" ]] ||
+      fail "Missing or unsafe PostgreSQL installation files"
+    first_entry="$(find "$TARGET/data" -mindepth 1 -print -quit)" || fail "Cannot inspect PostgreSQL data directory"
+    [[ -z "$first_entry" ]] || fail "PostgreSQL data directory is not empty"
+    # Porownaj parametry bez wypisywania hasla ani ladowania pliku .env jako kodu.
+    grep -Fxq "POSTGRES_DB=$PG_DATABASE" "$TARGET/.env" &&
+      grep -Fxq "POSTGRES_USER=$PG_USER" "$TARGET/.env" &&
+      grep -Eq '^POSTGRES_PASSWORD=[a-f0-9]{64}$' "$TARGET/.env" &&
+      docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$pg_id" |
+        grep -E '^POSTGRES_(DB|USER|PASSWORD)=' | sort | cmp -s - <(sort "$TARGET/.env") ||
+      fail "PostgreSQL settings do not match the existing installation"
+    info "Starting the previously created PostgreSQL container $PG_CONTAINER"
+    start_pg
+  fi
   networks="$(docker network ls --format '{{.Name}}')" || fail "Cannot list networks"
   net_id=
   if grep -Fxq "$NETWORK" <<<"$networks"; then
@@ -197,23 +234,15 @@ if [[ "$component" == pg ]]; then
   fi
   [[ "$(docker network inspect -f '{{len .Containers}}' "$net_id")" == 0 ]] ||
     fail "Network $NETWORK disappeared or became occupied. Preserved $TARGET"
-  pg_check='PGPASSWORD="$POSTGRES_PASSWORD" /opt/postgresql-custom/bin/psql -Xw -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "SHOW block_size" | grep -Fxq 32768'
   pg_id="$(docker create --name "$PG_CONTAINER" --network "$net_id" --network-alias primary \
     --restart unless-stopped --env-file "$TARGET/.env" --mount "type=bind,src=$TARGET/data,dst=/var/lib/postgresql" \
     --health-cmd "$pg_check" --health-interval 3s --health-timeout 5s --health-retries 30 "$pg_image")" ||
     fail "Cannot create container. Preserved $TARGET and network $NETWORK"
   info "Created $PG_CONTAINER. Credentials are in $TARGET/.env"
   if (( START )); then
-    docker start "$pg_id" >/dev/null || fail "Cannot start $PG_CONTAINER"
-    docker exec "$pg_id" /opt/postgresql-custom/bin/pg_config --configure | grep -F -- '--with-blocksize=32' >/dev/null || fail "PostgreSQL build does not use 32 KiB pages"
-    for _ in {1..60}; do
-      if docker exec "$pg_id" sh -c "$pg_check" 2>/dev/null; then
-        info "POSTGRESQL: PASS block_size=32768"
-        exit 0
-      fi
-      sleep 2
-    done
-    fail "PostgreSQL 32 KiB readiness was not confirmed"
+    start_pg
+  else
+    info "PostgreSQL is not running. Repeat install pg with the same options and --apply --start."
   fi
   exit 0
 fi
@@ -367,7 +396,7 @@ if [[ "$MODE" == native ]]; then
   fail "No published, verified native FOD $VERSION package"
 fi
 verify_template "$TEMPLATE_ROOT"
-info "TEMPLATE: PASS (FOD $VERSION, SHA-256 manifest i files matching)"
+info "TEMPLATE: PASS (FOD $VERSION, SHA-256 manifest and files matching)"
 
 if (( IN_PLACE )); then
   [[ -f "$TARGET/compose.yaml" && -f "$TARGET/.env" && -f "$TARGET/fod.ini" ]] || fail "Target does not contain a complete FOD installation: $TARGET"
