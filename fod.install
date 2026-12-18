@@ -182,8 +182,16 @@ if [[ "$component" == pg ]]; then
     net_id="$(docker network inspect -f '{{.Id}}' "$NETWORK")" || fail "Cannot verify PostgreSQL network"
     [[ "$net_id" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid PostgreSQL network ID"
     identity="$(docker inspect -f '{{.Name}}|{{.State.Status}}|{{.Config.Image}}|{{.HostConfig.NetworkMode}}|{{len .Mounts}}|{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}{{end}}' "$pg_id")" || fail "Cannot inspect PostgreSQL container"
-    [[ "$identity" == "/$PG_CONTAINER|created|$pg_image|$net_id|1|bind|$TARGET/data|/var/lib/postgresql" ]] ||
-      fail "Container already exists. Only a matching install pg container in created state can be started"
+    # Docker moze zapisac nazwe sieci lub jej pelny identyfikator.
+    # Rozdziel kontrole, zeby wskazac przyczyne odmowy bez ujawniania hasel.
+    IFS='|' read -r actual_name pg_state actual_image network_mode mount_count pg_mount <<<"$identity"
+    [[ "$actual_name" == "/$PG_CONTAINER" ]] || fail "Unexpected PostgreSQL container name"
+    [[ "$pg_state" == created ]] || fail "Cannot resume first start of $PG_CONTAINER: state=$pg_state, expected created"
+    [[ "$actual_image" == "$pg_image" ]] || fail "PostgreSQL image differs from the pinned image: $actual_image"
+    [[ "$network_mode" == "$net_id" || "$network_mode" == "$NETWORK" ]] ||
+      fail "PostgreSQL network mismatch: mode=$network_mode, expected $NETWORK ($net_id)"
+    [[ "$identity" == "/$PG_CONTAINER|created|$pg_image|$network_mode|1|bind|$TARGET/data|/var/lib/postgresql" ]] ||
+      fail "Expected one bind from $TARGET/data to /var/lib/postgresql, found count=$mount_count ($pg_mount)"
     [[ -d "$TARGET/data" && ! -L "$TARGET/data" && -f "$TARGET/.env" && ! -L "$TARGET/.env" ]] ||
       fail "Missing or unsafe PostgreSQL installation files"
     first_entry="$(find "$TARGET/data" -mindepth 1 -print -quit)" || fail "Cannot inspect PostgreSQL data directory"

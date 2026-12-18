@@ -258,7 +258,7 @@ case "$1" in
     case "$*" in
       *'.Config.Env'*) cat "$pg_fixture/.env" ;;
       *'.HostConfig.NetworkMode'*)
-        printf '/fod-pg-primary-1|%s|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|%064d|1|bind|%s/data|/var/lib/postgresql\n' "$pg_state" 1 "$pg_fixture" ;;
+        printf '/fod-pg-primary-1|%s|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|%s|1|bind|%s/data|/var/lib/postgresql\n' "$pg_state" "${mock_network:-$(printf '%064d' 1)}" "$pg_fixture" ;;
       *) printf '%064d\n' 2 ;;
     esac ;;
   network)
@@ -295,7 +295,13 @@ MOCK
     grep -Fxq start "$LOG"
     if grep -Eq '^(create|pull|rm)$' "$LOG"; then exit 1; fi
     cmp "$TMP/pg-before" "$pg_fixture/.env"
+    # Ten sam kontener z nazwa sieci zamiast jej ID.
     : > "$LOG"
+    mock_network=fod-pg-network pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"
+    grep -Fxq start "$LOG"
+    : > "$LOG"
+    if mock_network=other pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out" 2>&1; then exit 1; fi
+    grep -Fq 'network mismatch' "$TMP/out"
     if pg_state=exited "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"; then exit 1; fi
     if pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --pg-user other --apply --start >"$TMP/out"; then exit 1; fi
     if grep -Fxq start "$LOG"; then exit 1; fi
