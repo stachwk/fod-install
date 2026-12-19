@@ -390,9 +390,38 @@ if [[ "$component" == pg ]]; then
   exit 0
 fi
 
+# Id jednostek zalezy od kanonicznej sciezki instalacji, a nie od trybu FOD.
+# Oddzielne targety moga pracowac rownolegle bez wspolnych uslug systemd.
+client_unit_paths() {
+  local canonical unit_key
+  canonical="$(realpath -m -- "$TARGET")" || fail "Cannot resolve client target"
+  [[ "$TARGET" == "$canonical" ]] || fail "Client target must use a canonical path: $TARGET"
+  unit_key="$(printf '%s' "$canonical" | sha256sum | cut -c1-16)" || fail "Cannot compute unit identity"
+  [[ "$unit_key" =~ ^[0-9a-f]{16}$ ]] || fail "Invalid unit identity"
+  client_unit="fod-compose-${unit_key}.service"
+  mount_unit="fod-mount-propagation-${unit_key}.service"
+  unit="$SYSTEMD_DIR/$client_unit"
+  propagation="$SYSTEMD_DIR/$mount_unit"
+}
+
 read_installation() {
-  unit="$SYSTEMD_DIR/fod-compose.service"
-  propagation="$SYSTEMD_DIR/fod-mount-propagation.service"
+  client_unit_paths
+  # Stare instalacje zachowuja niezmienione nazwy i nie sa migrowane automatycznie.
+  if [[ ! -e "$unit" && ! -L "$unit" ]]; then
+    if [[ -f "$SYSTEMD_DIR/fod-compose.service" &&
+          ! -L "$SYSTEMD_DIR/fod-compose.service" ]] &&
+       grep -Fxq "WorkingDirectory=$TARGET" "$SYSTEMD_DIR/fod-compose.service"; then
+      client_unit=fod-compose.service
+      mount_unit=fod-mount-propagation.service
+      unit="$SYSTEMD_DIR/$client_unit"
+      propagation="$SYSTEMD_DIR/$mount_unit"
+    fi
+  fi
+  if [[ "$client_unit" != fod-compose.service &&
+        -f "$SYSTEMD_DIR/fod-compose.service" ]] &&
+     grep -Fxq "WorkingDirectory=$TARGET" "$SYSTEMD_DIR/fod-compose.service"; then
+    fail "Both legacy and instance units claim $TARGET"
+  fi
   if [[ ! -f "$unit" ]] || ! grep -Fxq "WorkingDirectory=$TARGET" "$unit"; then
     (( ! APPLY && ! ORPHANED )) || fail "No FOD service unit found for the specified directory"
     info "No managed installation found in this directory"
@@ -436,15 +465,15 @@ remove_orphaned_units() {
   path="$(sed -n 's|^ExecStart=/usr/bin/mount --make-rshared ||p' "$propagation")"
   [[ "$path" =~ ^/[a-zA-Z0-9._/-]+$ && "$path" != / && ( "$explicit_mount" == 0 || "$path" == "$MOUNT" ) ]] ||
     fail "Unknown propagation path"
-  state="$(systemctl show --value -p ActiveState fod-compose.service)" || fail "Cannot inspect FOD service"
-  [[ "$state" == inactive || "$state" == failed ]] || fail "fod-compose.service is $state. Refusing cleanup"
+  state="$(systemctl show --value -p ActiveState "$client_unit")" || fail "Cannot inspect FOD service"
+  [[ "$state" == inactive || "$state" == failed ]] || fail "$client_unit is $state. Refusing cleanup"
   [[ -z "$(grep -E '^ExecStop(Post)?=' "$propagation")" ]] || fail "Unexpected propagation stop command"
   # Uwzglednij rowniez zatrzymane kontenery oraz stare nazwy klientow.
   clients="$(docker ps -a --format '{{.Names}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.project.working_dir"}}')" ||
     fail "Cannot inspect Docker clients"
   while IFS='|' read -r candidate service directory; do
-    [[ "$candidate" != fod-client && "$candidate" != fod-client-* && "$service" != fod && "$directory" != "$TARGET" ]] ||
-      fail "Container $candidate still exists. Refusing units-only cleanup"
+    [[ "$directory" != "$TARGET" ]] ||
+      fail "Container $candidate still belongs to $TARGET. Refusing units-only cleanup"
   done <<<"$clients"
   # Bez pliku override identyfikator sesji jest nieznany. Dopuszczamy tylko brak montowania albo pojedynczy bind.
   fs='__unknown_fod_session__'
@@ -455,9 +484,9 @@ remove_orphaned_units() {
   backup="$(mktemp -d "$SYSTEMD_DIR/.fod-backup.XXXXXXXX")" || fail "Cannot create unit backup"
   cp -p -- "$unit" "$propagation" "$backup/" || fail "Cannot back up units"
   info "Unit backup: $backup"
-  systemctl disable fod-compose.service fod-mount-propagation.service || fail "Cannot disable units"
-  systemctl stop fod-mount-propagation.service || fail "Cannot stop propagation unit"
-  cmp -s "$unit" "$backup/fod-compose.service" && cmp -s "$propagation" "$backup/fod-mount-propagation.service" ||
+  systemctl disable "$client_unit" "$mount_unit" || fail "Cannot disable units"
+  systemctl stop "$mount_unit" || fail "Cannot stop propagation unit"
+  cmp -s "$unit" "$backup/$client_unit" && cmp -s "$propagation" "$backup/$mount_unit" ||
     fail "Unit files changed during cleanup"
   rm -- "$unit" "$propagation" || fail "Cannot remove orphaned units"
   systemctl daemon-reload || fail "Cannot reload systemd"
@@ -512,7 +541,7 @@ configure_client() {
   [[ -f "$lock" && ! -L "$lock" ]] && grep -Fxq "        source: $lock" "$override" || fail "Unknown client lock"
   [[ -f "$ini" && ! -L "$ini" && -f "$TARGET/compose.yaml" && -f "$TARGET/.env" ]] || fail "Missing client configuration"
   [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod" ]] || fail "Unknown client start command"
-  active="$(systemctl show --value -p ActiveState fod-compose.service)" || fail "Cannot read service state"
+  active="$(systemctl show --value -p ActiveState "$client_unit")" || fail "Cannot read service state"
   layer="$(mount_state)" || fail "Cannot inspect mount"
   current="$(docker ps -a --filter "name=^/${name}$" --format '{{.Names}}')" || fail "Docker unavailable"
   if [[ -n "$current" ]]; then
@@ -557,7 +586,7 @@ configure_client() {
   if (( running )); then
     # SIGTERM bez wymuszonego SIGKILL. Poczekaj na zwolnienie montowania przez FUSE.
     timeout 40 docker stop --signal SIGTERM --timeout -1 "$id" >/dev/null || fail "Client shutdown not confirmed"
-    systemctl stop fod-compose.service || fail "Cannot stop client unit"
+    systemctl stop "$client_unit" || fail "Cannot stop client unit"
   fi
   exec 9<"$lock" && flock -n 9 || fail "Client session is still locked"
   [[ "$(mount_state)" == bind && -z "$(find "$path" -mindepth 1 -maxdepth 1 -print -quit || echo error)" ]] || fail "Expected empty shared bind after shutdown"
@@ -570,9 +599,9 @@ configure_client() {
   if (( running )); then
     if ! restart_configured_client; then
       # Nie nadpisuj konfiguracji pod aktywnym klientem po niejednoznacznym starcie.
-      if [[ "$(mount_state)" == bind && "$(systemctl show --value -p ActiveState fod-compose.service)" == failed ]]; then
+      if [[ "$(mount_state)" == bind && "$(systemctl show --value -p ActiveState "$client_unit")" == failed ]]; then
         cp -p "$tmp/fod.ini" "$ini" && cp -p "$tmp/override.yaml" "$override" || fail "Restore failed. Backup: $tmp"
-        systemctl start fod-compose.service || fail "Previous settings restored, restart failed"
+        systemctl start "$client_unit" || fail "Previous settings restored, restart failed"
         fail "New configuration failed. Previous configuration restored"
       fi
       fail "Could not verify remount. Inspect status and backup $tmp"
@@ -583,7 +612,7 @@ configure_client() {
 
 restart_configured_client() {
   local state
-  systemctl start fod-compose.service || return 1
+  systemctl start "$client_unit" || return 1
   for _ in {1..60}; do
     state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$name")" || return 1
     case "$state" in
@@ -608,7 +637,7 @@ if [[ "$ACTION" == status ]]; then
   read_installation
   info "target=$TARGET project=$project container=$name"
   info "mount=$path session=$fs"
-  for service in fod-compose.service fod-mount-propagation.service; do
+  for service in "$client_unit" "$mount_unit"; do
     state="$(systemctl show --value -p ActiveState "$service")" || fail "Cannot read state for $service"
     info "$service=$state"
   done
@@ -653,7 +682,7 @@ if [[ "$ACTION" == uninstall ]]; then
     $5==p {if (++n>1 || $4!=p || $0 !~ / - (ext4|xfs) /) exit 1}
     index($5,p"/")==1 || index($0," "fs" ") {exit 1}
   ' /proc/self/mountinfo || fail "Mount is active or ambiguous"
-  systemctl disable --now fod-compose.service fod-mount-propagation.service || fail "Cannot disable services"
+  systemctl disable --now "$client_unit" "$mount_unit" || fail "Cannot disable services"
   docker rm "$id" || fail "Cannot remove client"
   rm -- "$unit" "$propagation" || fail "Cannot remove service units"
   systemctl daemon-reload || fail "systemd daemon-reload failed"
@@ -683,6 +712,7 @@ verify_template() {
 }
 verify_template "$TEMPLATE_ROOT"
 info "TEMPLATE: PASS (FOD $VERSION, SHA-256 manifest and files matching)"
+client_unit_paths
 
 if (( IN_PLACE )); then
   [[ -f "$TARGET/compose.yaml" && -f "$TARGET/.env" && -f "$TARGET/fod.ini" ]] || fail "Target does not contain a complete FOD installation: $TARGET"
@@ -699,6 +729,7 @@ if (( IN_PLACE )); then
 else
   [[ -d "$(dirname -- "$TARGET")" ]] || fail "Target parent directory is missing"
   PROJECT="$(printf '%s' "$(basename -- "$TARGET")" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9_-' '-')"
+  PROJECT="${PROJECT}-${unit_key}"
   [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "Invalid Compose project name"
   BASE_COMPOSE="$TARGET/compose.yaml"
   ENV_FILE="$TARGET/.env"
@@ -823,24 +854,24 @@ if (( IN_PLACE )); then
 fi
 
 if (( ! APPLY )); then
-  info "PLAN: target=$TARGET mount=$MOUNT project=$PROJECT network=$NETWORK mode=$CLIENT_MODE allow_other=${ACCESS:-false}"
+  info "PLAN: target=$TARGET mount=$MOUNT project=$PROJECT network=$NETWORK mode=$CLIENT_MODE allow_other=${ACCESS:-false} units=$client_unit,$mount_unit"
   info "DRY RUN: no files, containers, PostgreSQL instances, or mounts were changed."
   exit 0
 fi
 
 start_client() {
-  systemctl enable fod-mount-propagation.service fod-compose.service >/dev/null || fail "Cannot enable FOD units"
-  systemctl start fod-compose.service || fail "Failed to start FOD through systemd"
+  systemctl enable "$mount_unit" "$client_unit" >/dev/null || fail "Cannot enable FOD units"
+  systemctl start "$client_unit" || fail "Failed to start FOD through systemd"
   healthy=0
   for _ in {1..60}; do
     state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CONTAINER_NAME" 2>/dev/null || true)"
     case "$state" in
       running\|healthy) healthy=1; break ;;
-      exited\|*|dead\|*) systemctl stop fod-compose.service >/dev/null 2>&1 || true; fail "FOD exited during startup: $state" ;;
+      exited\|*|dead\|*) systemctl stop "$client_unit" >/dev/null 2>&1 || true; fail "FOD exited during startup: $state" ;;
     esac
     sleep 2
   done
-  (( healthy )) || { systemctl stop fod-compose.service >/dev/null 2>&1 || true; fail "FOD did not reach health=healthy within 120 seconds"; }
+  (( healthy )) || { systemctl stop "$client_unit" >/dev/null 2>&1 || true; fail "FOD did not reach health=healthy within 120 seconds"; }
   info "START: PASS (container=$CONTAINER_NAME health=healthy mount=$MOUNT)"
 }
 
@@ -881,7 +912,11 @@ if (( IN_PLACE )) && [[ -e "$OVERRIDE" ]]; then
 fi
 [[ ! -e "$MOUNT" && ! -L "$MOUNT" ]] || fail "Mountpoint appeared concurrently. Refusing to overwrite it"
 
-[[ ! -e "$SYSTEMD_DIR/fod-compose.service" && ! -e "$SYSTEMD_DIR/fod-mount-propagation.service" ]] || fail "FOD systemd units already exist. Refusing to overwrite them"
+[[ ! -e "$unit" && ! -L "$unit" && ! -e "$propagation" && ! -L "$propagation" ]] || fail "FOD systemd units for this target already exist. Refusing to overwrite them"
+if [[ -f "$SYSTEMD_DIR/fod-compose.service" ]] &&
+   grep -Fxq "WorkingDirectory=$TARGET" "$SYSTEMD_DIR/fod-compose.service"; then
+  fail "Legacy FOD systemd units already belong to this target. Refusing to overwrite them"
+fi
 
 # Refuse any existing mount layer at the selected target. A managed host bind
 # underlay may be prepared only on a fresh directory; never reuse an FUSE path.
@@ -986,11 +1021,11 @@ fi
 
 # Rewrite systemd units with the stable final target and project arguments.
 COMPOSE_ARGS="--env-file $ENV_FILE -p $PROJECT -f $BASE_COMPOSE -f $OVERRIDE"
-cat > "$SYSTEMD_DIR/fod-mount-propagation.service" <<EOF_MOUNT_UNIT
+cat > "$propagation" <<EOF_MOUNT_UNIT
 [Unit]
 Description=Prepare FOD rshared mount underlay
 After=local-fs.target
-Before=fod-compose.service
+Before=${client_unit}
 
 [Service]
 Type=oneshot
@@ -1002,11 +1037,11 @@ ExecStart=/usr/bin/mount --make-rshared ${MOUNT}
 [Install]
 WantedBy=multi-user.target
 EOF_MOUNT_UNIT
-cat > "$SYSTEMD_DIR/fod-compose.service" <<EOF_FOD_UNIT
+cat > "$unit" <<EOF_FOD_UNIT
 [Unit]
 Description=FOD Docker client ${VERSION}
-Requires=docker.service fod-mount-propagation.service
-After=docker.service fod-mount-propagation.service
+Requires=docker.service ${mount_unit}
+After=docker.service ${mount_unit}
 
 [Service]
 Type=oneshot
@@ -1021,7 +1056,7 @@ TimeoutStopSec=45
 [Install]
 WantedBy=multi-user.target
 EOF_FOD_UNIT
-chmod 0644 "$SYSTEMD_DIR/fod-mount-propagation.service" "$SYSTEMD_DIR/fod-compose.service"
+chmod 0644 "$propagation" "$unit"
 systemctl daemon-reload || fail "systemctl daemon-reload failed"
 if (( START )); then
   start_client

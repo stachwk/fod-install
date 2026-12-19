@@ -49,6 +49,13 @@ grep -Fq 'mode=readwrite' <<<"$output"
 grep -Fq 'allow_other=false' <<<"$output"
 readonly_output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install client --mode readonly --target "$TMP/readonly-target" --mount-dir "$TMP/readonly-mount")"
 grep -Fq 'mode=readonly' <<<"$readonly_output"
+# Id uslug musi byc stabilne i niezalezne dla roznych katalogow target.
+unit_a="$(sed -n 's/.* units=\([^ ]*\).*/\1/p' <<<"$output")"
+unit_b="$(sed -n 's/.* units=\([^ ]*\).*/\1/p' <<<"$readonly_output")"
+[[ "$unit_a" != "$unit_b" ]]
+[[ "$unit_a" == "$(sed -n 's/.* units=\([^ ]*\).*/\1/p' <<<"$(PATH="$BIN:$PATH" "$ROOT/fod.install" --target "$TMP/new-target" --mount-dir "$TMP/new-mount")")" ]]
+grep -Eq 'units=fod-compose-[a-f0-9]{16}\.service,fod-mount-propagation-[a-f0-9]{16}\.service' <<<"$output"
+grep -Eq 'units=fod-compose-[a-f0-9]{16}\.service,fod-mount-propagation-[a-f0-9]{16}\.service' <<<"$readonly_output"
 output_access="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$TMP/new-target" --mount-dir "$TMP/new-mount" --allow-other)"
 grep -Fq 'allow_other=true' <<<"$output_access"
 if "$ROOT/fod.install" install pg --allow-other >"$TMP/out" 2>&1; then exit 1; fi
@@ -72,7 +79,7 @@ client_mount() {
 }
 mkdir "$TMP/a" "$TMP/b"
 first="$(client_mount "$TMP/a/client-01" demo)"
-[[ "$first" =~ ^/srv/fod/mounts/fod/client-01/[0-9a-f]{16}$ ]]
+[[ "$first" =~ ^/srv/fod/mounts/fod/client-01-[0-9a-f]{16}/[0-9a-f]{16}$ ]]
 [[ "$first" == "$(client_mount "$TMP/a/client-01" demo)" ]]
 [[ "$first" != "$(client_mount "$TMP/a/client-01" other)" ]]
 [[ "$first" != "$(client_mount "$TMP/b/client-01" demo)" ]]
@@ -217,6 +224,18 @@ sed "s|/proc/self/mountinfo|$TMP/mountinfo|g" "$ROOT/fod.install" > "$TMP/status
 echo "1 0 8:1 $TMP/demo $TMP/demo rw shared:1 - ext4 /dev/test rw" > "$TMP/mountinfo"
 output="$(PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture")"
 grep -Fq 'STATUS: PREPARED' <<<"$output"
+# Ta sama instalacja moze byc odczytana po nowych nazwach, obok starych.
+(
+  export FOD_INSTALL_SYSTEMD_DIR="$TMP/instance-units"
+  mkdir -p "$FOD_INSTALL_SYSTEMD_DIR"
+  sid="$(printf '%s' "$fixture" | sha256sum | cut -c1-16)"
+  cp "$TMP/units/fod-compose.service" "$FOD_INSTALL_SYSTEMD_DIR/fod-compose-$sid.service"
+  cp "$TMP/units/fod-mount-propagation.service" "$FOD_INSTALL_SYSTEMD_DIR/fod-mount-propagation-$sid.service"
+  output="$(PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture")"
+  grep -Fq "fod-compose-$sid.service=inactive" <<<"$output"
+  grep -Fq "fod-mount-propagation-$sid.service=inactive" <<<"$output"
+  [[ -f "$TMP/units/fod-compose.service" ]]
+)
 # Sprawdz zmiane uprawnien i powrot do ustawienia domyslnego na atrapach.
 (
   export PATH="$BIN:$PATH" FOD_INSTALL_SYSTEMD_DIR="$TMP/access-units"
@@ -259,7 +278,9 @@ grep -Fq 'STATUS: PREPARED' <<<"$output"
   "${cleanup[@]}" --dry-run >"$TMP/out"
   grep -Fq "Orphaned units" "$TMP/out"
   if unit_state=active "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
-  if existing_client='fod-client-old|fod|/opt/fod' "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+  if existing_client="fod-client-old|fod|$TMP/missing" "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+  # Inne klienty nie blokuja czyszczenia obcych osieroconych jednostek.
+  existing_client='fod-client-other|fod|/opt/another' "${cleanup[@]}" --dry-run >"$TMP/out"
   cp "$TMP/mountinfo" "$TMP/original"
   echo "2 1 0:7 / $TMP/demo rw - fuse fod:other rw" >> "$TMP/mountinfo"
   if "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi

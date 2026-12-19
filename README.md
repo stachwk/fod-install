@@ -52,6 +52,33 @@ sudo ./fod.install install client --mode readonly --apply --start
 does not make PostgreSQL read-only. Verify a readonly deployment by checking that
 a normal file creation attempt on the mounted FOD path fails.
 
+## Multiple client instances on one host
+
+New installations use two systemd units uniquely and deterministically named
+for their canonical `--target` directory:
+
+- `fod-compose-<target-hash>.service`
+- `fod-mount-propagation-<target-hash>.service`
+
+Compose project names also include the same target hash, avoiding collisions
+when two directories have the same basename. Each client has its own
+container and mount while sharing the PostgreSQL database. `readwrite` and
+`readonly` clients can run independently. The legacy `/opt/fod` deployment
+using `fod-compose.service` and `fod-mount-propagation.service` is
+recognized without renaming or stopping those services. The installer does
+not touch `fod-docker-deploy.service`.
+
+Example for an additional read-only client:
+
+```bash
+sudo ./fod.install install client --target /opt/fod-readonly-test --mode readonly --apply --start
+sudo ./fod.install status --target /opt/fod-readonly-test
+```
+
+Use `status`, `configure` and `uninstall` with that same target; they operate
+on only its own pair of units. Run independent integration checks before
+relying on a new mount for production writes.
+
 ## Local user access
 
 The default client restricts access to root and the mount owner. For a new
