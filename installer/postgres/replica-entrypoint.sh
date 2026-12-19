@@ -40,4 +40,8 @@ else
   unset PGPASSWORD
 fi
 
-exec /usr/local/bin/docker-entrypoint.sh postgres -c hot_standby=on -c hot_standby_feedback=off
+exec /usr/local/bin/docker-entrypoint.sh postgres \
+  -c hot_standby=on \
+  -c hot_standby_feedback=off \
+  -c max_wal_senders=64 \
+  -c max_replication_slots=32

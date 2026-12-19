@@ -491,6 +491,8 @@ MOCK
   grep -Fq 'FOD_PRIMARY_HOST=db.example.net' "$TMP/pg-slave-1/.env"
   grep -Eq '^FOD_REPLICA_SLOT=fod_replica_[a-f0-9]{16}$' "$TMP/pg-slave-1/.env"
   [[ -f "$TMP/pg-slave-1/replica-entrypoint.sh" ]]
+  grep -Fq -- '-c max_wal_senders=64' "$TMP/pg-slave-1/replica-entrypoint.sh"
+  grep -Fq -- '-c max_replication_slots=32' "$TMP/pg-slave-1/replica-entrypoint.sh"
   export test_pg_data="$TMP/pg/data"
   # Wznowienie korzysta z istniejacego kontenera i zachowuje dane logowania.
   (
@@ -541,6 +543,7 @@ MOCK
 case "$*" in
   ps*) echo fod-pg-primary-1 ;;
   *'.Id'*) printf '%064d\n' 1 ;;
+  *'{{range .Mounts}}{{.Type}}'*) echo "/fod-pg-primary-1|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|bind|${fixture%/*}/pg/data|/var/lib/postgresql;" ;;
   *'.Config.Image'*) echo "/fod-pg-primary-1|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|1|bind|${fixture%/*}/pg/data|/var/lib/postgresql" ;;
   *State.Status*) echo "$mock_state" ;;
   'rm '*) echo "$*" >> "$CALL_LOG" ;;

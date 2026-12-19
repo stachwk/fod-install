@@ -371,7 +371,6 @@ if [[ "$component" == pg ]]; then
       exec 8>"$LOCK_FILE" || fail "Cannot open installer lock"
       flock -n 8 || fail "Another FOD installation is in progress"
     fi
-    info "UNINSTALL PLAN: PostgreSQL container=$PG_CONTAINER target=$TARGET"
     stored_mode="$(env_value "$TARGET/.env" FOD_PG_MODE || true)"
     if [[ "$stored_mode" == master || "$stored_mode" == slave ]]; then
       if (( ! explicit_container )); then
@@ -382,6 +381,7 @@ if [[ "$component" == pg ]]; then
         [[ -n "$NETWORK" ]] || NETWORK=fod-pg-network
       fi
     fi
+    info "UNINSTALL PLAN: PostgreSQL container=$PG_CONTAINER target=$TARGET"
     names="$(docker ps -a --format '{{.Names}}')" || fail "Cannot list containers"
     if ! grep -Fxq "$PG_CONTAINER" <<<"$names"; then
       info "Container $PG_CONTAINER does not exist. Nothing to remove. Directories, networks, and volumes are preserved."
@@ -390,8 +390,16 @@ if [[ "$component" == pg ]]; then
     [[ -f "$TARGET/.env" && -d "$TARGET/data" && ! -L "$TARGET/data" ]] || fail "No PostgreSQL installation found in $TARGET"
     id="$(docker inspect --type container -f '{{.Id}}' "$PG_CONTAINER")" || fail "PostgreSQL container is missing"
     [[ "$id" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid PostgreSQL container ID"
-    pg_identity="$(docker inspect -f '{{.Name}}|{{.Config.Image}}|{{len .Mounts}}|{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}{{end}}' "$id")" || fail "Container metadata is unavailable"
-    [[ "$pg_identity" == "/$PG_CONTAINER|$pg_image|1|bind|$TARGET/data|/var/lib/postgresql" ]] || fail "Container does not match the install pg deployment in $TARGET"
+    stored_mode="$(env_value "$TARGET/.env" FOD_PG_MODE || true)"
+    pg_identity="$(docker inspect -f '{{.Name}}|{{.Config.Image}}|{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}};{{end}}' "$id")" || fail "Container metadata is unavailable"
+    case "$stored_mode" in
+      master)
+        expected_identity="/$PG_CONTAINER|$pg_image|bind|$TARGET/data|/var/lib/postgresql;bind|$TARGET/master-init.sh|/docker-entrypoint-initdb.d/10-fod-replication.sh;" ;;
+      slave)
+        expected_identity="/$PG_CONTAINER|$pg_image|bind|$TARGET/data|/var/lib/postgresql;bind|$TARGET/replica-entrypoint.sh|/usr/local/bin/fod-install-replica-entrypoint.sh;" ;;
+      *) expected_identity="/$PG_CONTAINER|$pg_image|bind|$TARGET/data|/var/lib/postgresql;" ;;
+    esac
+    [[ "$pg_identity" == "$expected_identity" ]] || fail "Container does not match the install pg deployment in $TARGET"
     state="$(docker inspect -f '{{.State.Status}}' "$id")" || fail "PostgreSQL state is unavailable"
     info "State=$state. Only the container will be removed. Data, configuration, and network are preserved."
     (( APPLY )) || exit 0
@@ -484,19 +492,27 @@ if [[ "$component" == pg ]]; then
     # Rozdziel kontrole, zeby wskazac przyczyne odmowy bez ujawniania hasel.
     IFS='|' read -r actual_name pg_state actual_image network_mode mount_count pg_mount <<<"$identity"
     [[ "$actual_name" == "/$PG_CONTAINER" ]] || fail "Unexpected PostgreSQL container name"
+    stored_mode="$(env_value "$TARGET/.env" FOD_PG_MODE || true)"
+    [[ -n "$stored_mode" ]] || stored_mode=standalone
     expected_state=created
     if [[ "$ACTION" == init ]]; then expected_state=running; fi
     if (( REPAIR_PG )); then expected_state=exited; fi
+    if [[ "$ACTION" == install && ( "$stored_mode" == master || "$stored_mode" == slave ) && "$pg_state" == exited ]]; then expected_state=exited; fi
     [[ "$pg_state" == "$expected_state" ]] || fail "$PG_CONTAINER: state=$pg_state, expected $expected_state"
     [[ "$actual_image" == "$pg_image" ]] || fail "PostgreSQL image differs from the pinned image: $actual_image"
     [[ "$network_mode" == "$net_id" || "$network_mode" == "$NETWORK" ]] ||
       fail "PostgreSQL network mismatch: mode=$network_mode, expected $NETWORK ($net_id)"
-    [[ "$identity" == "/$PG_CONTAINER|$expected_state|$pg_image|$network_mode|1|bind|$TARGET/data|/var/lib/postgresql" ]] ||
-      fail "Expected one bind from $TARGET/data to /var/lib/postgresql, found count=$mount_count ($pg_mount)"
+    case "$stored_mode" in
+      master)
+        expected_mounts="2|bind|$TARGET/data|/var/lib/postgresqlbind|$TARGET/master-init.sh|/docker-entrypoint-initdb.d/10-fod-replication.sh" ;;
+      slave)
+        expected_mounts="2|bind|$TARGET/data|/var/lib/postgresqlbind|$TARGET/replica-entrypoint.sh|/usr/local/bin/fod-install-replica-entrypoint.sh" ;;
+      *) expected_mounts="1|bind|$TARGET/data|/var/lib/postgresql" ;;
+    esac
+    [[ "$mount_count|$pg_mount" == "$expected_mounts" ]] ||
+      fail "Unexpected PostgreSQL data or script mounts (count=$mount_count, mounts=$pg_mount)"
     [[ -d "$TARGET/data" && ! -L "$TARGET/data" && -f "$TARGET/.env" && ! -L "$TARGET/.env" ]] ||
       fail "Missing or unsafe PostgreSQL installation files"
-    stored_mode="$(env_value "$TARGET/.env" FOD_PG_MODE || true)"
-    [[ -n "$stored_mode" ]] || stored_mode=standalone
     if [[ "$ACTION" == install && "$stored_mode" != "$PG_MODE" ]]; then
       fail "Existing PostgreSQL mode is $stored_mode; repeat the command with --mode $stored_mode"
     fi
@@ -538,8 +554,14 @@ if [[ "$component" == pg ]]; then
       exit 0
     fi
     first_entry="$(find "$TARGET/data" -mindepth 1 -print -quit)" || fail "Cannot inspect PostgreSQL data directory"
-    [[ -z "$first_entry" || "$REPAIR_PG" == 1 ]] || fail "PostgreSQL data directory is not empty"
-    prepare_pg_data
+    if [[ "$stored_mode" == slave ]]; then
+      [[ -f "$TARGET/data/18/docker/PG_VERSION" && -f "$TARGET/data/18/docker/standby.signal" ]] ||
+        fail "Existing PostgreSQL slave data is not a verified standby"
+    else
+      [[ -z "$first_entry" || "$REPAIR_PG" == 1 || ( "$stored_mode" == master && -f "$TARGET/data/18/docker/PG_VERSION" ) ]] ||
+        fail "PostgreSQL data directory is not empty"
+    fi
+    if [[ "$stored_mode" != slave ]]; then prepare_pg_data; fi
     info "Starting the previously created PostgreSQL container $PG_CONTAINER"
     start_pg
   fi
