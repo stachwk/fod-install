@@ -1,0 +1,157 @@
+# Install FOD monitoring
+
+`fod.install install prometheus` prepares three native systemd services on one Linux host.
+They run the FOD session exporter, PostgreSQL 18 supplemental collector and Prometheus server.
+Prometheus retains samples under the target's `data/` directory for 15 days by default.
+The default endpoints are `127.0.0.1:9818`, `127.0.0.1:9819` and `127.0.0.1:9090`.
+The server scrapes all three endpoints every 10 seconds. Its web UI supports PromQL queries.
+Use `--port`, `--fod-port`, `--pg-port` and `--retention-days` to change these settings.
+All endpoints bind to loopback. LAN PostgreSQL connections are independent of these listeners.
+
+## Prerequisites
+
+Use Linux with systemd, Python 3, a trusted native Prometheus binary for the host architecture,
+`fod-monitor` compatible with your FOD database, and a `psql` executable that supports PostgreSQL 18.
+The installer copies the supplied Prometheus binary into the target. It does not install OS packages.
+Obtain Prometheus from your distribution or the [official downloads](https://prometheus.io/download/).
+Check the release's provenance and checksum before supplying its executable.
+
+Create a service account if needed, for example on Debian/Ubuntu:
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin fod-monitoring
+```
+
+Prepare a restricted database login following the public
+[FOD monitoring role guide](https://github.com/stachwk/fod-prometheus/blob/main/docs/monitor-role.md)
+and the [PostgreSQL collector guide](https://github.com/stachwk/fod-prometheus/blob/main/docs/postgresql-collector.md).
+The installer does not create database roles or change grants, FOD sessions or schema.
+Both collectors connect to the intended primary using read-only sessions.
+Use a protected password file and configure TLS for remote connections.
+The service account must be able to execute `fod-monitor` and `psql` and read any TLS certificate files.
+
+The exporter scripts are downloaded without GitHub authentication from public
+[stachwk/fod-prometheus](https://github.com/stachwk/fod-prometheus), pinned to commit
+`0c2b384dc1693482495238f89de8107897c6335e` and checked against bundled SHA-256 values.
+The source identifies itself as prototype 0.1.0, and strictly accepts monitor and session version 3.5.22.
+FOD 3.5.27/3.5.28/3.5.38 sessions are rejected by this pinned exporter.
+Monitoring those versions requires a separately validated compatible exporter release
+or an explicitly supplied compatible checkout. Installing this stack alone does not
+add support for newer FOD sessions.
+Public repository availability does not establish production qualification.
+For offline installation, `--source-dir /path/to/fod-prometheus` copies trusted local scripts instead.
+That explicit override does not enforce the pinned source checksums.
+
+## Prepare configuration
+
+Create a private working directory and edit the files below. Substitute the endpoint, user,
+database and exact live session selectors. Use distinct aliases for the RW and RO mounts.
+The mount paths can be found with `fod.install status --target ...`.
+Check selectors against `fod-monitor cluster --json` using the restricted account.
+
+```bash
+install -d -m 0700 "$HOME/fod-monitoring-config"
+cd "$HOME/fod-monitoring-config"
+umask 077
+cat > fod.json <<'JSON'
+{
+  "command": ["/usr/local/bin/fod-monitor", "cluster", "--json"],
+  "slots": {
+    "rw": {"host_name": "host-a", "mountpoint": "/actual/rw/mount"},
+    "ro": {"host_name": "host-b", "mountpoint": "/actual/ro/mount"}
+  },
+  "interval_seconds": 10,
+  "timeout_seconds": 5,
+  "max_sample_age_seconds": 30
+}
+JSON
+cat > pg.json <<'JSON'
+{"command": ["/usr/bin/psql"], "interval_seconds": 10, "timeout_seconds": 5}
+JSON
+cat > monitor.env <<'ENV'
+FOD_MONITOR_DSN="host=primary.example.net port=15432 dbname=foddbname user=fod_observer sslmode=verify-full options='-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=1000'"
+PGHOST=primary.example.net
+PGPORT=15432
+PGDATABASE=foddbname
+PGUSER=fod_observer
+PGSSLMODE=verify-full
+PGSSLROOTCERT=/etc/fod-monitoring/ca.crt
+PGCONNECT_TIMEOUT=3
+PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=1000"
+ENV
+cat > monitor.pgpass <<'PASS'
+primary.example.net:15432:foddbname:fod_observer:REPLACE_WITH_PASSWORD
+PASS
+chmod 0600 monitor.env monitor.pgpass
+```
+
+Set `sslrootcert=/etc/fod-monitoring/ca.crt` in `FOD_MONITOR_DSN` too if the monitor's
+libpq connection does not inherit the matching `PGSSLROOTCERT`. The environment file uses
+systemd assignment syntax. It is not executed as a shell script. `PGPASSFILE` is set by the
+installer to the installed protected copy. Credentials never need to appear in command arguments.
+
+## Install and start
+
+From the complete fod-install checkout, preview the plan with your actual paths:
+
+```bash
+./fod.install install prometheus \
+  --target /opt/fod-prometheus \
+  --prometheus-bin /usr/local/bin/prometheus \
+  --run-user fod-monitoring \
+  --config "$HOME/fod-monitoring-config/fod.json" \
+  --pg-config "$HOME/fod-monitoring-config/pg.json" \
+  --env-file "$HOME/fod-monitoring-config/monitor.env" \
+  --pgpass-file "$HOME/fod-monitoring-config/monitor.pgpass"
+```
+
+Repeat with `sudo` and `--apply --start` to install, enable and start the three services.
+`--apply` alone prepares the files and units without starting them. `--start` requires `--apply`.
+A plan performs local validation without downloading source or probing the database.
+Apply rejects occupied ports and any existing target or generated unit names.
+Existing configurations are preserved. In-place upgrades are not implemented for monitoring.
+If preparation or startup fails, inspect the target and printed units before retrying.
+Prepared files are retained for diagnosis. Do not delete the TSDB to retry a start.
+
+Unit names include a hash of the resolved target, e.g. `fod-monitoring-<hash>-server.service`.
+The exact names are printed and saved in `installation.json`. Start prepared units manually
+with `sudo systemctl enable --now` followed by those three names. Use `systemctl status`
+and `journalctl -u` with the printed names for diagnostics. Stop only those units with
+`sudo systemctl stop` when monitoring should stop. Client and database units are independent.
+The existing `fod.install status` and `uninstall` commands continue to manage their documented
+client/database components. They do not manage monitoring services.
+
+## Verify collection
+
+```bash
+curl --fail http://127.0.0.1:9818/metrics
+curl --fail http://127.0.0.1:9819/metrics
+curl --fail http://127.0.0.1:9090/-/ready
+curl --fail --get --data-urlencode 'query=up' http://127.0.0.1:9090/api/v1/query
+curl --fail --get --data-urlencode 'query=fod_telemetry_up' http://127.0.0.1:9090/api/v1/query
+```
+
+Expect three scrape targets with `up=1`. Also verify `fod_collector_up=1`,
+`fod_telemetry_up=1` for every selected live mount and healthy PostgreSQL collector metrics.
+HTTP success alone does not establish successful database collection.
+The first valid sample initializes counters. Write and read test data through an existing
+RW mount, read through RO, then compare `fod_write_bytes_total` and `fod_read_bytes_total`
+after another collection interval. PostgreSQL metrics describe their documented database
+or cluster scope and cannot be attributed to an individual FOD mount.
+
+## Automated validation
+
+```bash
+python3 -m unittest discover -s tests -p test_prometheus_install.py
+sudo python3 -m unittest discover -s tests -p test_prometheus_install.py
+sudo python3 tests/test_prometheus_stack.py \
+  --source-dir /path/to/fod-prometheus \
+  --prometheus-bin /path/to/prometheus --run-user YOUR_TEST_USER
+```
+
+The opt-in integration test starts three isolated systemd services on free loopback ports,
+uses the public pinned exporter download and an actual Prometheus executable, and checks
+scraping, fresh synthetic FOD telemetry, a counter delta and PostgreSQL block geometry.
+It removes its own units and temporary data afterwards. Synthetic inputs do not qualify
+production grants, TLS, or telemetry from a live FOD mount. The supplied source checkout
+is used only for the test fixtures. No FOD client or PostgreSQL service is stopped.

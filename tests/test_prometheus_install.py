@@ -48,6 +48,21 @@ class MonitoringInstallTests(unittest.TestCase):
         self.assertFalse(self.target.exists())
         self.assertFalse(self.units.exists())
 
+    def test_bad_public_download_checksum_is_rejected(self):
+        with patch.object(installer.urllib.request, 'urlopen') as http:
+            http.return_value.__enter__.return_value.read.return_value = b'changed source'
+            with self.assertRaises(ValueError):
+                installer.exporter_sources(None)
+
+    def test_public_download_plan_has_no_network_calls(self):
+        args = self.args.copy()
+        index = args.index('--source-dir')
+        del args[index:index + 2]
+        with patch.object(installer.urllib.request, 'urlopen') as http:
+            installer.main(args)
+            http.assert_not_called()
+        self.assertFalse(self.target.exists())
+
     def test_start_requires_apply(self):
         with self.assertRaises(ValueError):
             installer.main(self.args + ['--start'])
@@ -75,7 +90,8 @@ class MonitoringInstallTests(unittest.TestCase):
 
     @unittest.skipUnless(os.geteuid() == 0, 'root apply test')
     def test_apply_and_start_only_monitoring_units(self):
-        with patch.object(installer.subprocess, 'run') as run:
+        with patch.object(installer.subprocess, 'run') as run, patch.object(installer.urllib.request, 'urlopen') as http:
+            http.return_value.__enter__.return_value.status = 200
             installer.main(self.args + ['--apply', '--start'])
         names = json.loads((self.target / 'installation.json').read_text())['units']
         self.assertEqual(len(names), 3)

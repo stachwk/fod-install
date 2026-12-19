@@ -12,6 +12,28 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
+import urllib.request
+
+EXPORTER_REVISION = "0c2b384dc1693482495238f89de8107897c6335e"
+EXPORTER_HASHES = {
+    "exporter.py": "147872b52b0104f9bb1446977e1c323528d304d2c243a39fb56ea7a29f658d43",
+    "pg_exporter.py": "6aeabe87227da6ef90e9538afc9d723cb0dcfcc1f482783d78c94b93490cdde8",
+}
+
+def exporter_sources(source):
+    result = {}
+    for name, digest in EXPORTER_HASHES.items():
+        if source:
+            data = (source / name).read_bytes()
+        else:
+            url = f"https://raw.githubusercontent.com/stachwk/fod-prometheus/{EXPORTER_REVISION}/{name}"
+            with urllib.request.urlopen(url, timeout=30) as response:
+                data = response.read(1024 * 1024)
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError("Downloaded exporter checksum mismatch")
+        result[name] = data.decode("utf-8")
+    return result
 
 
 def safe_path(value):
@@ -55,7 +77,7 @@ def service(user, target, command, environment=False, write=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--target', default='/opt/fod-prometheus')
-    parser.add_argument('--source-dir', required=True, help='Trusted fod-prometheus checkout')
+    parser.add_argument('--source-dir', help='Optional trusted local checkout instead of pinned public download')
     parser.add_argument('--prometheus-bin', required=True)
     parser.add_argument('--config', required=True, help='FOD exporter JSON with actual session selectors')
     parser.add_argument('--pg-config', required=True, help='PostgreSQL exporter JSON')
@@ -74,12 +96,12 @@ def main(argv=None):
     if args.start and not args.apply:
         raise ValueError('--start requires --apply')
     target = safe_path(args.target)
-    source = safe_path(args.source_dir)
+    source = safe_path(args.source_dir) if args.source_dir else None
     binary = safe_path(args.prometheus_bin)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError('A trusted executable Prometheus binary is required')
     for name in ('exporter.py', 'pg_exporter.py'):
-        if not (source / name).is_file():
+        if source and not (source / name).is_file():
             raise ValueError('Incomplete fod-prometheus checkout')
     if not re.fullmatch(r'[a-z_][a-z0-9_-]*', args.run_user):
         raise ValueError('Invalid service user')
@@ -125,6 +147,12 @@ def main(argv=None):
     lock_path = os.environ.get('FOD_INSTALL_LOCK_FILE', '/run/lock/fod.install.lock')
     with open(lock_path, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        parent = target.parent
+        while not parent.exists():
+            parent = parent.parent
+        if os.statvfs(parent).f_flag & os.ST_NOEXEC:
+            raise ValueError('Target filesystem is mounted noexec')
+        sources = exporter_sources(source)
         sockets = []
         try:
             for port in ports:
@@ -132,6 +160,7 @@ def main(argv=None):
                 sockets.append(sock)
                 sock.bind(('127.0.0.1', port))
             target.mkdir(mode=0o755, parents=True, exist_ok=False)
+            target.chmod(0o755)
             def write(name, text, mode=0o644, owner=False):
                 path = target / name
                 with path.open('x') as out:
@@ -140,7 +169,7 @@ def main(argv=None):
                 if owner:
                     os.chown(path, user.pw_uid, user.pw_gid)
             for name in ('exporter.py', 'pg_exporter.py'):
-                write(name, (source / name).read_text())
+                write(name, sources[name])
             shutil.copyfile(binary, target / 'prometheus')
             (target / 'prometheus').chmod(0o755)
             write('fod.json', json.dumps(fod_config), 0o600, True)
@@ -162,7 +191,7 @@ def main(argv=None):
             for index, (name, command) in enumerate(zip(names, commands)):
                 with (units_dir / name).open('x') as out:
                     out.write(service(args.run_user, target, command, index < 2, index == 2))
-            write('installation.json', json.dumps({'units': names, 'ports': ports, 'source': str(source)}))
+            write('installation.json', json.dumps({'units': names, 'ports': ports, 'source': str(source) if source else EXPORTER_REVISION}))
         finally:
             for sock in sockets:
                 sock.close()
@@ -170,6 +199,18 @@ def main(argv=None):
         if args.start:
             subprocess.run(['systemctl', 'enable', '--now', *names], check=True)
             subprocess.run(['systemctl', 'is-active', *names], check=True)
+            deadline = time.monotonic() + 20
+            for port, endpoint in ((args.port, '/-/ready'), (args.fod_port, '/metrics'), (args.pg_port, '/metrics')):
+                while True:
+                    try:
+                        with urllib.request.urlopen(f'http://127.0.0.1:{port}{endpoint}', timeout=2) as response:
+                            if response.status == 200:
+                                break
+                    except OSError:
+                        pass
+                    if time.monotonic() >= deadline:
+                        raise ValueError('Monitoring HTTP startup failed; inspect the installed units')
+                    time.sleep(0.5)
         print('Installed. Configuration and TSDB data remain under ' + str(target))
 
 

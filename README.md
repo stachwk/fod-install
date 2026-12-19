@@ -12,7 +12,18 @@ cd ~/git/fod-install
 ./fod.install --help
 ```
 
-The default client version is FOD 3.5.28. Version 3.5.27 is also available. The installer is Docker-only. Client mode defaults to `readwrite`; use `--mode readonly` for a client that rejects filesystem writes. For new clients, legacy `--mode docker` selects `readwrite`. `--mode native` remains unsupported.
+The default client version is FOD 3.5.28. Version 3.5.27 is also available. FOD client installation is Docker-only. The optional monitoring stack uses native systemd services. Client mode defaults to `readwrite`; use `--mode readonly` for a client that rejects filesystem writes. For new clients, legacy `--mode docker` selects `readwrite`. `--mode native` remains unsupported.
+
+## Install monitoring
+
+Use `./fod.install install prometheus --help` to install the FOD session exporter,
+PostgreSQL 18 supplemental collector and Prometheus server as independent native
+systemd services. The exporters are downloaded from the public `stachwk/fod-prometheus`
+repository at a pinned commit with checksum verification. Supply a trusted Prometheus
+binary, a non-root service account, session selectors and restricted database credentials.
+The pinned FOD exporter currently accepts only version 3.5.22 telemetry. Monitoring
+3.5.28 clients requires an exporter compatibility update.
+See the [complete monitoring installation and verification guide](docs/prometheus.md).
 
 ## Install an FOD client
 
