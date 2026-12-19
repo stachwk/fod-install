@@ -128,10 +128,10 @@ reject_client_options() {
   grep -Fq "$expected" "$TMP/out"
 }
 reject_client_options "Missing value" --pg-host --dry-run --apply
-reject_client_options "Choose either" --pg-container local --pg-host pg.example.test
-reject_client_options "planning only" --pg-host pg.example.test --apply
 reject_client_options "Invalid PostgreSQL port" --pg-port 18446744073709551617
 reject_client_options "Unsupported characters" --mount-dir '/srv/fod/$client'
+combined_remote_plan="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$TMP/combined-remote" --pg-container fod-pg-local --pg-host pg.example.test --pg-port 15432)"
+grep -Fq 'mode=readwrite' <<<"$combined_remote_plan"
 
 if PATH="$BIN:$PATH" "$ROOT/fod.install" install client --in-place --mode readwrite --target "$TMP/in-place" >"$TMP/out" 2>&1; then
   echo 'readonly in-place unexpectedly passed' >&2; exit 1
@@ -147,6 +147,8 @@ output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode readwrite --target "$TMP/
 grep -Fq 'DRY RUN:' <<<"$output"
 output="$(PSQL_MODE=fail PATH="$BIN:$PATH" "$ROOT/fod.install" --mode readwrite --target "$TMP/unavailable-target" --mount-dir "$TMP/unavailable-mount" --pg-host pg.example.test --pg-user foduser)"
 [[ ! -e "$TMP/unavailable-target" && ! -e "$TMP/unavailable-mount" ]]
+if PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$TMP/remote-apply" --pg-host pg.example.test --pg-user foduser --apply >"$TMP/out" 2>&1; then exit 1; fi
+grep -Fq 'requires --pg-container as a local credential source' "$TMP/out"
 
 # User-supplied docs are subject to the same pinned manifest and file hashes.
 mkdir -p "$TMP/docs/installer/templates/docker"
@@ -395,8 +397,10 @@ output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode master --targe
 grep -Fq 'mode=master' <<<"$output"
 output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode master --target "$TMP/pg-published-master" --publish-port 55432 --bind-address 0.0.0.0)"
 grep -Fq 'mode=master' <<<"$output"
-if PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode slave --target "$TMP/pg-bad-publish" --primary-host db.example.net --replication-env-file "$TMP/replication.env" --publish-port 5432 >"$TMP/out" 2>&1; then exit 1; fi
-grep -Fq 'require --mode master' "$TMP/out"
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode slave --target "$TMP/pg-published-slave" --primary-host db.example.net --replication-env-file "$TMP/replication.env" --publish-port 55442 --bind-address 192.168.1.185)"
+grep -Fq 'mode=slave' <<<"$output"
+if PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg-bad-publish" --publish-port 5432 >"$TMP/out" 2>&1; then exit 1; fi
+grep -Fq 'require --mode master or slave' "$TMP/out"
 mkdir -p "$TMP/local-master/data"
 cat > "$TMP/local-master/.env" <<'EOF'
 POSTGRES_DB=foddbname
@@ -485,11 +489,13 @@ MOCK
   grep -Eq '^FOD_REPLICATION_PASSWORD=[a-f0-9]{64}$' "$TMP/pg-master/.env"
   [[ -f "$TMP/pg-master/master-init.sh" ]]
   export test_pg_data="$TMP/pg-slave-1/data"
-  PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode slave --target "$TMP/pg-slave-1" --network fod-remote --primary-host db.example.net --primary-port 55432 --replication-env-file "$TMP/replication.env" --apply >"$TMP/out"
+  PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode slave --target "$TMP/pg-slave-1" --network fod-remote --primary-host db.example.net --primary-port 55432 --replication-env-file "$TMP/replication.env" --publish-port 55442 --bind-address 192.168.1.185 --apply >"$TMP/out"
   grep -Fq 'Created fod-pg-slave-1-' "$TMP/out"
   grep -Fxq 'FOD_PG_MODE=slave' "$TMP/pg-slave-1/.env"
   grep -Fq 'FOD_PRIMARY_HOST=db.example.net' "$TMP/pg-slave-1/.env"
   grep -Eq '^FOD_REPLICA_SLOT=fod_replica_[a-f0-9]{16}$' "$TMP/pg-slave-1/.env"
+  grep -Fxq 'FOD_PG_PUBLISH_PORT=55442' "$TMP/pg-slave-1/.env"
+  grep -Fxq 'FOD_PG_BIND_ADDRESS=192.168.1.185' "$TMP/pg-slave-1/.env"
   [[ -f "$TMP/pg-slave-1/replica-entrypoint.sh" ]]
   grep -Fq -- '-c max_wal_senders=64' "$TMP/pg-slave-1/replica-entrypoint.sh"
   grep -Fq -- '-c max_replication_slots=32' "$TMP/pg-slave-1/replica-entrypoint.sh"

@@ -184,7 +184,7 @@ if [[ "$component" == pg && "$ACTION" == install ]]; then
   case "$PG_MODE" in standalone|master|slave) ;; *) fail "Unknown PostgreSQL mode: $PG_MODE" ;; esac
   [[ "$PRIMARY_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PRIMARY_PORT >= 1 && 10#$PRIMARY_PORT <= 65535 )) || fail "Invalid primary PostgreSQL port"
   if (( PUBLISH_PORT_EXPLICIT || BIND_ADDRESS_EXPLICIT )); then
-    [[ "$PG_MODE" == master ]] || fail "--publish-port and --bind-address require --mode master"
+    [[ "$PG_MODE" == master || "$PG_MODE" == slave ]] || fail "--publish-port and --bind-address require --mode master or slave"
     [[ "$PG_PUBLISH_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PG_PUBLISH_PORT >= 1 && 10#$PG_PUBLISH_PORT <= 65535 )) || fail "Invalid PostgreSQL publish port"
     [[ "$PG_BIND_ADDRESS" =~ ^[0-9a-fA-F:.]+$ ]] || fail "Invalid PostgreSQL bind address"
   fi
@@ -220,10 +220,13 @@ if [[ "$component" == pg && "$ACTION" == install ]]; then
   esac
 fi
 if [[ -n "$PG_HOST" ]]; then
-  (( ! explicit_container )) || fail "Choose either --pg-host or --pg-container"
   [[ "$PG_HOST" =~ ^[a-zA-Z0-9._:%-]+$ ]] || fail "Invalid PostgreSQL host"
-  # Odrzuc niewspierany tryb przed kontaktem z baza i Dockerem.
-  (( ! APPLY )) || fail "Remote PostgreSQL supports planning only. Omit --apply"
+  if (( APPLY )); then
+    [[ "$component" == client && "$ACTION" == install ]] && (( explicit_container )) ||
+      fail "Applying a remote PostgreSQL client requires --pg-container as a local credential source"
+  elif (( explicit_container )) && [[ "$component" != client || "$ACTION" != install ]]; then
+    fail "Combining --pg-host with --pg-container is only available for install client"
+  fi
 fi
 if [[ "$component" == client && "$ACTION" == install ]]; then
   # Sciezki trafiaja do plikow Compose i polecen systemd.
@@ -538,7 +541,7 @@ if [[ "$component" == pg ]]; then
         cmp -s "$SCRIPT_DIR/installer/postgres/replica-entrypoint.sh" "$TARGET/replica-entrypoint.sh" || fail "PostgreSQL replica entrypoint was changed"
       fi
     fi
-    if [[ "$stored_mode" == master ]]; then
+    if [[ "$stored_mode" == master || "$stored_mode" == slave ]]; then
       stored_publish="$(env_value "$TARGET/.env" FOD_PG_PUBLISH_PORT || true)"
       stored_bind="$(env_value "$TARGET/.env" FOD_PG_BIND_ADDRESS || true)"
       port_bindings="$(docker inspect -f '{{json .HostConfig.PortBindings}}' "$pg_id")" || fail "Cannot inspect PostgreSQL published port"
@@ -650,6 +653,9 @@ if [[ "$component" == pg ]]; then
       chmod 0644 "$TARGET/replica-entrypoint.sh"
       printf 'POSTGRES_DB=%s\nPOSTGRES_USER=%s\nPOSTGRES_PASSWORD=%s\nPGPASSWORD=%s\nPGDATA=/var/lib/postgresql/18/docker\nFOD_PG_MODE=slave\nFOD_PG_CONTAINER=%s\nFOD_REPLICATION_USER=%s\nFOD_REPLICATION_PASSWORD=%s\nFOD_PRIMARY_HOST=%s\nFOD_PRIMARY_PORT=%s\nFOD_REPLICA_SLOT=%s\nFOD_NETWORK=%s\n' \
         "$PRIMARY_DB" "$PRIMARY_PG_USER" "$PRIMARY_PG_PASSWORD" "$REPL_PASSWORD" "$PG_CONTAINER" "$REPL_USER" "$REPL_PASSWORD" "$PRIMARY_HOST" "$PRIMARY_PORT" "$REPLICA_SLOT" "$NETWORK" > "$TARGET/.env" || fail "Cannot write .env"
+      if [[ -n "$PG_PUBLISH_PORT" ]]; then
+        printf 'FOD_PG_PUBLISH_PORT=%s\nFOD_PG_BIND_ADDRESS=%s\n' "$PG_PUBLISH_PORT" "$PG_BIND_ADDRESS" >> "$TARGET/.env"
+      fi
       if [[ -n "$PRIMARY_CONTAINER" ]]; then
         printf 'FOD_PRIMARY_CONTAINER=%s\n' "$PRIMARY_CONTAINER" >> "$TARGET/.env"
       fi ;;
@@ -672,6 +678,7 @@ if [[ "$component" == pg ]]; then
       create_args+=(--health-cmd "$pg_check" --health-interval 3s --health-timeout 5s --health-retries 30 "$pg_image" postgres -c wal_level=replica -c max_wal_senders=64 -c max_replication_slots=32 -c max_slot_wal_keep_size=4GB) ;;
     slave)
       create_args+=(--mount "type=bind,src=$TARGET/replica-entrypoint.sh,dst=/usr/local/bin/fod-install-replica-entrypoint.sh,readonly")
+      if [[ -n "$PG_PUBLISH_PORT" ]]; then create_args+=(--publish "$PG_BIND_ADDRESS:$PG_PUBLISH_PORT:5432"); fi
       create_args+=(--health-cmd "$pg_check" --health-interval 3s --health-timeout 5s --health-retries 120 --health-start-period 10s --entrypoint /bin/sh "$pg_image" /usr/local/bin/fod-install-replica-entrypoint.sh) ;;
     standalone)
       create_args+=(--health-cmd "$pg_check" --health-interval 3s --health-timeout 5s --health-retries 30 "$pg_image") ;;
@@ -1147,15 +1154,19 @@ IMAGE_REF="ghcr.io/stachwk/fod-client@${IMAGE_DIGEST}"
 run_sql() {
   local db=$1 sql=$2
   if [[ -n "$PG_HOST" ]]; then
-    command -v psql >/dev/null 2>&1 || return 3
-    PGCONNECT_TIMEOUT=5 psql -X -w -v ON_ERROR_STOP=1 -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$db" -Atqc "$sql"
+    docker exec -e FOD_PROBE_SQL="$sql" -e FOD_PROBE_DB="$db" \
+      -e FOD_PROBE_HOST="$PG_HOST" -e FOD_PROBE_PORT="$PG_PORT" -e FOD_PROBE_USER="$PG_USER" "$PG_CONTAINER" sh -c '
+        PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=5 psql -X -w -v ON_ERROR_STOP=1 \
+          -h "$FOD_PROBE_HOST" -p "$FOD_PROBE_PORT" -U "$FOD_PROBE_USER" \
+          -d "$FOD_PROBE_DB" -Atqc "$FOD_PROBE_SQL"
+      '
   else
     docker exec -e FOD_PROBE_SQL="$sql" -e FOD_PROBE_DB="$db" "$PG_CONTAINER" sh -c '
       printf "%s\n" "$FOD_PROBE_SQL" | PGPASSWORD="$POSTGRES_PASSWORD" psql -X -w -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$FOD_PROBE_DB" -Atqf -
     '
   fi
 }
-if (( APPLY )) && [[ -z "$PG_HOST" ]]; then
+if (( APPLY )); then
   [[ "$(docker inspect -f '{{.State.Running}}' "$PG_CONTAINER" 2>/dev/null || true)" == true ]] || fail "PostgreSQL container $PG_CONTAINER is not running. The client requires a running server with an initialized FOD schema."
   db_health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$PG_CONTAINER" 2>/dev/null || true)"
   [[ "$db_health" == healthy || "$db_health" == none ]] || fail "PostgreSQL container is not healthy: $db_health"
@@ -1171,7 +1182,7 @@ if (( APPLY )); then
   info "POSTGRESQL: PASS (database=$PG_DATABASE schema=$schema_number minimum_client=$minimum_version migration=false)"
 fi
 
-if (( APPLY )) && [[ -z "$PG_HOST" ]]; then
+if (( APPLY )); then
   [[ "$(docker network inspect -f '{{.Name}}' "$NETWORK" 2>/dev/null || true)" == "$NETWORK" ]] || fail "Docker PostgreSQL network is missing: $NETWORK"
 fi
 if (( IN_PLACE )); then

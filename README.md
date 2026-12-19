@@ -27,7 +27,7 @@ A new client gets a unique mount path under `/srv/fod/mounts/fod/<project>/<sess
 
 Client target and mount paths support ASCII letters, digits, dots, underscores, hyphens and slashes. For an in-place installation, the installer uses `FOD_PG_PASSWORD` from the existing environment file and recognizes the legacy `POSTGRES_PASSWORD` key when the client key is absent.
 
-Use `--pg-host` instead of `--pg-container` to preview a remote PostgreSQL configuration. This plan does not probe the database. Applying a client configuration requires a local PostgreSQL container.
+Use `--pg-host` to preview a remote PostgreSQL configuration; plans do not probe the database. To apply a client using a remote server, also provide `--pg-container` as the local source of database credentials and PostgreSQL client. Both the local container and the client's Docker network must reach the remote host. The remote server must use the same database, user, and password. The installer checks the remote schema through the local container, then the FOD client connects to `--pg-host` and `--pg-port`.
 
 Add `--apply` to prepare files and inactive systemd units. Add `--start` with `--apply` to enable and start the client. The installer does not create or migrate an FOD schema.
 
@@ -143,6 +143,8 @@ sudo ./fod.install install pg --mode slave --target /opt/fod-pg-slave-1 \
 ```
 
 The container name is resolved inside the shared Docker network. Repeat with a different target for every additional slave; the installer derives a unique container name and replication slot from each target. The slaves share the master's replication account. Replica slots are dropped when a stopped slave is uninstalled; uninstall needs the primary to be reachable.
+
+To let another host connect to a slave, publish its PostgreSQL port on the slave host's LAN address. For example, reserve port 15442 for a replica and use `--publish-port 15442 --bind-address 192.168.1.185`. Restrict access with the host firewall.
 
 For a primary reachable by host and port, provide a protected environment file with `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `FOD_REPLICATION_USER`, and `FOD_REPLICATION_PASSWORD`. This example uses the FOD registry's reserved `FOD_PG_PRIMARY_1_PORT=15432`; choose a free port on other hosts:
 
