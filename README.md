@@ -49,8 +49,11 @@ sudo ./fod.install install client --mode readonly --apply --start
 
 `readonly` writes `force_read_only = true` to the generated `fod.ini`; the default
 `readwrite` writes `force_read_only = false`. This affects only the FOD client and
-does not make PostgreSQL read-only. Verify a readonly deployment by checking that
-a normal file creation attempt on the mounted FOD path fails.
+does not make PostgreSQL read-only. FOD clients still need writable PostgreSQL
+for client and open-file lease state, including in `readonly` mode. A client
+cannot mount directly from a physical PostgreSQL standby. Verify a readonly
+deployment by checking that a normal file creation attempt on the mounted FOD
+path fails.
 
 ## Multiple client instances on one host
 
