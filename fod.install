@@ -393,7 +393,8 @@ fi
 # Id jednostek zalezy od kanonicznej sciezki instalacji, a nie od trybu FOD.
 # Oddzielne targety moga pracowac rownolegle bez wspolnych uslug systemd.
 client_unit_paths() {
-  local canonical unit_key
+  local canonical
+  # unit_key jest wynikiem funkcji, uzywanym takze przez projekt Compose.
   canonical="$(realpath -m -- "$TARGET")" || fail "Cannot resolve client target"
   [[ "$TARGET" == "$canonical" ]] || fail "Client target must use a canonical path: $TARGET"
   unit_key="$(printf '%s' "$canonical" | sha256sum | cut -c1-16)" || fail "Cannot compute unit identity"
