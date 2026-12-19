@@ -113,7 +113,7 @@ sudo ./fod.install configure client --no-allow-other --apply
 
 ## Install PostgreSQL
 
-`install pg` creates a separate PostgreSQL 18.7 server built with 32 KiB database pages. Defaults are `/opt/fod-pg`, container `fod-pg-primary-1`, and network `fod-pg-network`. The installer generates a password and stores credentials in `/opt/fod-pg/.env` with owner-only permissions. Persistent data is stored in `/opt/fod-pg/data`.
+`install pg` creates a separate PostgreSQL 18.7 server built with 32 KiB database pages. Without `--mode` it remains a standalone server. `--mode master` prepares a streaming-replication primary; `--mode slave` creates a physical read-only replica in its own target. Defaults for standalone/master are `/opt/fod-pg`, container `fod-pg-primary-1`, and network `fod-pg-network`. The installer generates passwords and stores credentials in `.env` with owner-only permissions. Persistent data is stored under each target's `data/` directory.
 
 The installer requires a new data directory and an unused container name. It reuses an existing network only when it is an empty local bridge named `fod-pg-network`, or when it is an empty local bridge labeled for the selected installation target. Existing database volumes are never attached. The PostgreSQL server starts without an FOD schema. Initialize FOD separately before installing a client.
 
@@ -123,6 +123,38 @@ sudo ./fod.install install pg --apply --start
 ```
 
 If you ran `install pg --apply` without `--start`, repeat the command with the same settings and add `--start`. The installer checks the container in `created` state, its image, network, data directory and credentials before starting it. It refuses to reuse a nonempty data directory. A successful block size check confirms PostgreSQL readiness only. Initialize the FOD schema once on a new, empty database before installing the client.
+
+### Streaming replication
+
+Create a primary explicitly to enable streaming replication:
+
+```bash
+sudo ./fod.install install pg --mode master --publish-port 15432 --apply --start
+```
+
+The master creates one shared `fod_repl` login in the cluster and supports up to 32 replication slots. Its generated replication password is in the protected `/opt/fod-pg/.env`. No host port is published by default. To accept slaves outside the Docker network, publish a host port and bind it to a reachable interface, for example `--publish-port 5432 --bind-address 0.0.0.0`. A firewall should restrict access to that port; the replication-only account is password protected, but the generated HBA rule accepts replication connections from any source address.
+
+Each slave needs its own empty target. Container-to-container replication uses the master's Docker network and reads the credentials from the primary target:
+
+```bash
+sudo ./fod.install install pg --mode slave --target /opt/fod-pg-slave-1 \
+  --primary-container fod-pg-primary-1 --primary-target /opt/fod-pg \
+  --apply --start
+```
+
+The container name is resolved inside the shared Docker network. Repeat with a different target for every additional slave; the installer derives a unique container name and replication slot from each target. The slaves share the master's replication account. Replica slots are dropped when a stopped slave is uninstalled; uninstall needs the primary to be reachable.
+
+For a primary reachable by host and port, provide a protected environment file with `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `FOD_REPLICATION_USER`, and `FOD_REPLICATION_PASSWORD`. This example uses the FOD registry's reserved `FOD_PG_PRIMARY_1_PORT=15432`; choose a free port on other hosts:
+
+```bash
+sudo chmod 0600 /root/fod-primary.env
+sudo ./fod.install install pg --mode slave --target /opt/fod-pg-remote-slave \
+  --network fod-pg-remote-slave-net \
+  --primary-host db.example.net --primary-port 5432 \
+  --replication-env-file /root/fod-primary.env --apply --start
+```
+
+That host must already be configured for PostgreSQL 18 physical streaming replication with the supplied replication account and permissions. The slave must be able to reach it from its Docker network. This command does not change a remote primary. Replication is asynchronous; there is no automatic failover or promotion. A slave is not a second writable master.
 
 ### Initialize the FOD schema
 

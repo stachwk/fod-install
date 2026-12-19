@@ -11,6 +11,9 @@ Usage:
   fod.install init pg [--target DIR] [--pg-container NAME] [--network NAME]
       [--pg-database NAME] [--pg-user USER] [--dry-run]
   fod.install install pg [--target DIR] [--pg-container NAME] [--network NAME]
+      [--mode master|slave] [--primary-container NAME | --primary-host HOST [--primary-port PORT]]
+      [--primary-target DIR | --replication-env-file FILE]
+      [--publish-port PORT] [--bind-address IP]
       [--pg-database NAME] [--pg-user USER] [--dry-run | --apply [--start [--repair-permissions]]]
   fod.install install client [--mode readwrite|readonly] [--version X.Y.Z]
       [--target DIR] [--mount-dir DIR] [--in-place]
@@ -27,7 +30,7 @@ Usage:
 init pg initializes an empty managed database immediately. Use --dry-run to check only.
 Install, configure and uninstall print a plan without --apply. Bare install means install client.
 --allow-other admits other local users subject to file permissions. Changing a live client remounts it.
-install pg creates a new PostgreSQL 18.7 server (32 KiB) in /opt/fod-pg.
+install pg creates a new PostgreSQL 18.7 server (32 KiB) in /opt/fod-pg. It defaults to standalone; use --mode master to prepare a streaming-replication primary or --mode slave to install a physical replica in its own target.
 --apply creates the container. Add --start to start it. This command does not initialize an FOD schema.
 --repair-permissions retries a stopped, failed first start with empty PostgreSQL directories only.
 install client requires an existing FOD database. Client version 3.5.28 is the default. Version 3.5.27 is also available.
@@ -59,12 +62,26 @@ REPAIR_PG=0
 ACTION=install
 PG_HOST=
 explicit_container=0
+TARGET_EXPLICIT=0
+PG_MODE=standalone
+PG_MODE_EXPLICIT=0
+PRIMARY_CONTAINER=
+PRIMARY_HOST=
+PRIMARY_PORT=5432
+PG_PUBLISH_PORT=
+PG_BIND_ADDRESS=127.0.0.1
+PUBLISH_PORT_EXPLICIT=0
+BIND_ADDRESS_EXPLICIT=0
+PRIMARY_TARGET=/opt/fod-pg
+PRIMARY_TARGET_EXPLICIT=0
+REPLICATION_ENV_FILE=
 PG_PORT=5432
 PG_USER=foduser
 PG_CONTAINER=fod-pg-primary-1
 PG_DATABASE=foddbname
 PG_SCHEMA=fod
 NETWORK=fod-pg-network
+NETWORK_EXPLICIT=0
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 SYSTEMD_DIR="${FOD_INSTALL_SYSTEMD_DIR:-/etc/systemd/system}"
 LOCK_FILE="${FOD_INSTALL_LOCK_FILE:-/run/lock/fod.install.lock}"
@@ -95,25 +112,32 @@ while (($#)); do
     esac
   elif [[ "$component" == pg && "$ACTION" == uninstall ]]; then
     case "$1" in
-      --target|--pg-container|--apply|--dry-run|--help|-h) ;;
+      --target|--pg-container|--network|--apply|--dry-run|--help|-h) ;;
       *) fail "Option unavailable for uninstall pg: $1" ;;
     esac
   elif [[ "$component" == pg ]]; then
     case "$1" in
-      --target|--pg-container|--network|--pg-database|--pg-user|--apply|--start|--repair-permissions|--dry-run|--help|-h) ;;
+      --target|--pg-container|--network|--pg-database|--pg-user|--mode|--primary-container|--primary-host|--primary-port|--primary-target|--replication-env-file|--publish-port|--bind-address|--apply|--start|--repair-permissions|--dry-run|--help|-h) ;;
       *) fail "Option unavailable for install pg: $1" ;;
     esac
   fi
   case "$1" in
     install|uninstall|status) fail "Subcommand must appear once at the beginning" ;;
-    --mode|--version|--target|--mount-dir|--docs-dir|--pg-host|--pg-port|--pg-user|--pg-container|--pg-database|--pg-schema|--network)
+    --mode|--primary-container|--primary-host|--primary-port|--primary-target|--replication-env-file|--publish-port|--bind-address|--version|--target|--mount-dir|--docs-dir|--pg-host|--pg-port|--pg-user|--pg-container|--pg-database|--pg-schema|--network)
       (($# >= 2)) && [[ -n "$2" && "$2" != --* && "$2" != -h ]] || fail "Missing value for $1"
       case "$1" in
-        --mode) [[ "$ACTION" == install && "$component" == client ]] || fail "--mode is only available for install client"; CLIENT_MODE=$2; MODE_EXPLICIT=1 ;; --version) VERSION=$2 ;; --target) TARGET=$2 ;;
+        --mode)
+          [[ "$ACTION" == install ]] || fail "--mode is only available for install"
+          if [[ "$component" == pg ]]; then PG_MODE=$2; PG_MODE_EXPLICIT=1
+          else CLIENT_MODE=$2; MODE_EXPLICIT=1; fi ;;
+        --primary-container) PRIMARY_CONTAINER=$2 ;; --primary-host) PRIMARY_HOST=$2 ;; --primary-port) PRIMARY_PORT=$2 ;;
+        --primary-target) PRIMARY_TARGET=$2; PRIMARY_TARGET_EXPLICIT=1 ;; --replication-env-file) REPLICATION_ENV_FILE=$2 ;;
+        --publish-port) PG_PUBLISH_PORT=$2; PUBLISH_PORT_EXPLICIT=1 ;; --bind-address) PG_BIND_ADDRESS=$2; BIND_ADDRESS_EXPLICIT=1 ;;
+        --version) VERSION=$2 ;; --target) TARGET=$2; TARGET_EXPLICIT=1 ;;
         --mount-dir) explicit_mount=1; MOUNT=$2 ;; --docs-dir) DOCS_DIR=$2 ;;
         --pg-host) PG_HOST=$2 ;; --pg-port) PG_PORT=$2 ;; --pg-user) PG_USER=$2 ;;
         --pg-container) explicit_container=1; PG_CONTAINER=$2 ;; --pg-database) PG_DATABASE=$2 ;;
-        --pg-schema) PG_SCHEMA=$2 ;; --network) NETWORK=$2 ;;
+        --pg-schema) PG_SCHEMA=$2 ;; --network) NETWORK=$2; NETWORK_EXPLICIT=1 ;;
       esac
       shift 2 ;;
     --in-place) IN_PLACE=1; shift ;;
@@ -156,6 +180,45 @@ for ident in "$PG_DATABASE" "$PG_SCHEMA" "$PG_CONTAINER" "$PG_USER" "$NETWORK"; 
   [[ "$ident" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || fail "Invalid PostgreSQL/Docker identifier: $ident"
 done
 [[ "$PG_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PG_PORT >= 1 && 10#$PG_PORT <= 65535 )) || fail "Invalid PostgreSQL port"
+if [[ "$component" == pg && "$ACTION" == install ]]; then
+  case "$PG_MODE" in standalone|master|slave) ;; *) fail "Unknown PostgreSQL mode: $PG_MODE" ;; esac
+  [[ "$PRIMARY_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PRIMARY_PORT >= 1 && 10#$PRIMARY_PORT <= 65535 )) || fail "Invalid primary PostgreSQL port"
+  if (( PUBLISH_PORT_EXPLICIT || BIND_ADDRESS_EXPLICIT )); then
+    [[ "$PG_MODE" == master ]] || fail "--publish-port and --bind-address require --mode master"
+    [[ "$PG_PUBLISH_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PG_PUBLISH_PORT >= 1 && 10#$PG_PUBLISH_PORT <= 65535 )) || fail "Invalid PostgreSQL publish port"
+    [[ "$PG_BIND_ADDRESS" =~ ^[0-9a-fA-F:.]+$ ]] || fail "Invalid PostgreSQL bind address"
+  fi
+  case "$PG_MODE" in
+    standalone|master)
+      [[ -z "$PRIMARY_CONTAINER$PRIMARY_HOST$REPLICATION_ENV_FILE" && "$PRIMARY_TARGET_EXPLICIT" == 0 ]] ||
+        fail "Primary connection options are only available for --mode slave" ;;
+    slave)
+      (( TARGET_EXPLICIT )) || fail "--mode slave requires a unique --target"
+      [[ -n "$PRIMARY_CONTAINER" || -n "$PRIMARY_HOST" ]] || fail "--mode slave requires --primary-container or --primary-host"
+      [[ -z "$PRIMARY_CONTAINER" || -z "$PRIMARY_HOST" ]] || fail "Choose either --primary-container or --primary-host"
+      if [[ -n "$PRIMARY_CONTAINER" ]]; then
+        [[ "$PRIMARY_CONTAINER" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || fail "Invalid primary container name"
+        [[ -z "$REPLICATION_ENV_FILE" ]] ||
+          fail "--primary-container uses credentials from --primary-target; do not specify --replication-env-file"
+      else
+        [[ "$PRIMARY_HOST" =~ ^[a-zA-Z0-9._:%-]+$ ]] || fail "Invalid primary PostgreSQL host"
+        (( PRIMARY_TARGET_EXPLICIT )) || [[ -n "$REPLICATION_ENV_FILE" ]] ||
+          fail "--primary-host requires --primary-target or --replication-env-file"
+        [[ ! ( -n "$REPLICATION_ENV_FILE" && "$PRIMARY_TARGET_EXPLICIT" == 1 ) ]] ||
+          fail "Choose one replication credential source"
+      fi
+      if (( ! explicit_container )); then
+        target_leaf="$(basename -- "$TARGET" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9_' '-')"
+        target_leaf="${target_leaf%-}"
+        target_leaf="${target_leaf#fod-pg-}"
+        target_leaf="${target_leaf#pg-}"
+        target_leaf="${target_leaf:0:48}"
+        target_hash="$(printf '%s' "$(realpath -m -- "$TARGET")" | sha256sum | cut -c1-8)" || fail "Cannot determine slave container identity"
+        PG_CONTAINER="fod-pg-${target_leaf}-${target_hash}"
+        [[ "$PG_CONTAINER" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || fail "Cannot derive a slave container name from --target"
+      fi ;;
+  esac
+fi
 if [[ -n "$PG_HOST" ]]; then
   (( ! explicit_container )) || fail "Choose either --pg-host or --pg-container"
   [[ "$PG_HOST" =~ ^[a-zA-Z0-9._:%-]+$ ]] || fail "Invalid PostgreSQL host"
@@ -229,18 +292,96 @@ init_pg_schema() {
   info "INIT: PASS schema=44 block_size=32768. Back up $secret securely."
 }
 
+env_value() {
+  local file=$1 key=$2 count value
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  count="$(grep -c "^${key}=" "$file" || true)"
+  [[ "$count" == 1 ]] || return 1
+  value="$(sed -n "s/^${key}=//p" "$file")"
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || return 1
+  printf '%s' "$value"
+}
+
+load_replication_credentials() {
+  local source=$1 env_mode mode_bits
+  if [[ "$source" == managed ]]; then
+    [[ "$PRIMARY_TARGET" =~ ^/[a-zA-Z0-9._/-]+$ && ! -L "$PRIMARY_TARGET" &&
+       "$PRIMARY_TARGET" == "$(realpath -m -- "$PRIMARY_TARGET")" ]] || fail "Invalid primary target"
+    [[ -f "$PRIMARY_TARGET/.env" && ! -L "$PRIMARY_TARGET/.env" ]] || fail "Missing primary environment file: $PRIMARY_TARGET/.env"
+    env_mode="$(env_value "$PRIMARY_TARGET/.env" FOD_PG_MODE)" || fail "Primary $PRIMARY_TARGET is not marked as a replication master"
+    [[ "$env_mode" == master ]] || fail "Primary $PRIMARY_TARGET is not installed with --mode master"
+    REPL_USER="$(env_value "$PRIMARY_TARGET/.env" FOD_REPLICATION_USER)" || fail "Missing FOD_REPLICATION_USER in primary environment"
+    REPL_PASSWORD="$(env_value "$PRIMARY_TARGET/.env" FOD_REPLICATION_PASSWORD)" || fail "Missing FOD_REPLICATION_PASSWORD in primary environment"
+    PRIMARY_DB="$(env_value "$PRIMARY_TARGET/.env" POSTGRES_DB)" || fail "Missing POSTGRES_DB in primary environment"
+    PRIMARY_PG_USER="$(env_value "$PRIMARY_TARGET/.env" POSTGRES_USER)" || fail "Missing POSTGRES_USER in primary environment"
+    PRIMARY_PG_PASSWORD="$(env_value "$PRIMARY_TARGET/.env" POSTGRES_PASSWORD)" || fail "Missing POSTGRES_PASSWORD in primary environment"
+  else
+    [[ -f "$REPLICATION_ENV_FILE" && ! -L "$REPLICATION_ENV_FILE" ]] || fail "Missing or unsafe replication environment file"
+    mode_bits="$(stat -c '%a' "$REPLICATION_ENV_FILE")" || fail "Cannot inspect replication environment file permissions"
+    [[ "$mode_bits" == 600 ]] || fail "Replication environment file must have mode 0600"
+    REPL_USER="$(env_value "$REPLICATION_ENV_FILE" FOD_REPLICATION_USER)" || fail "Missing FOD_REPLICATION_USER in replication environment file"
+    REPL_PASSWORD="$(env_value "$REPLICATION_ENV_FILE" FOD_REPLICATION_PASSWORD)" || fail "Missing FOD_REPLICATION_PASSWORD in replication environment file"
+    PRIMARY_DB="$(env_value "$REPLICATION_ENV_FILE" POSTGRES_DB)" || fail "Missing POSTGRES_DB in replication environment file"
+    PRIMARY_PG_USER="$(env_value "$REPLICATION_ENV_FILE" POSTGRES_USER)" || fail "Missing POSTGRES_USER in replication environment file"
+    PRIMARY_PG_PASSWORD="$(env_value "$REPLICATION_ENV_FILE" POSTGRES_PASSWORD)" || fail "Missing POSTGRES_PASSWORD in replication environment file"
+  fi
+  [[ "$REPL_USER" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && "$REPL_USER" != postgres ]] || fail "Invalid replication user"
+  [[ "$REPL_PASSWORD" =~ ^[a-fA-F0-9]{32,128}$ ]] || fail "Replication password must be a 32 to 128 character hexadecimal secret"
+  [[ "$PRIMARY_DB" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ && "$PRIMARY_PG_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]] || fail "Invalid primary database credentials"
+  [[ "$PRIMARY_PG_PASSWORD" =~ ^[a-fA-F0-9]{32,128}$ ]] || fail "Primary PostgreSQL password must be a 32 to 128 character hexadecimal secret"
+}
+
 if [[ "$component" == pg ]]; then
   (( ! REPAIR_PG || (APPLY && START) )) || fail "--repair-permissions requires --apply --start"
   (( ! START || APPLY )) || fail "--start requires --apply"
   [[ "$TARGET" =~ ^/[a-zA-Z0-9._/-]+$ && ! -L "$TARGET" && "$TARGET" == "$(realpath -m -- "$TARGET")" ]] || fail "Invalid PostgreSQL directory"
   pg_image=ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec
+  drop_replica_slot() {
+    local mode slot host port repl_user repl_password query primary_container primary_network
+    mode="$(env_value "$TARGET/.env" FOD_PG_MODE)" || return 0
+    [[ "$mode" == slave ]] || return 0
+    slot="$(env_value "$TARGET/.env" FOD_REPLICA_SLOT)" || fail "Missing replica slot metadata"
+    host="$(env_value "$TARGET/.env" FOD_PRIMARY_HOST)" || fail "Missing primary host metadata"
+    port="$(env_value "$TARGET/.env" FOD_PRIMARY_PORT)" || fail "Missing primary port metadata"
+    repl_user="$(env_value "$TARGET/.env" FOD_REPLICATION_USER)" || fail "Missing replication user metadata"
+    repl_password="$(env_value "$TARGET/.env" FOD_REPLICATION_PASSWORD)" || fail "Missing replication password metadata"
+    primary_container="$(env_value "$TARGET/.env" FOD_PRIMARY_CONTAINER || true)"
+    [[ "$slot" =~ ^fod_replica_[a-f0-9]{16}$ && "$host" =~ ^[A-Za-z0-9_.:-]+$ &&
+       "$port" =~ ^[0-9]{1,5}$ && "$repl_user" =~ ^[A-Za-z_][A-Za-z0-9_]*$ &&
+       "$repl_password" =~ ^[a-fA-F0-9]{32,128}$ ]] || fail "Invalid replica cleanup metadata"
+    query="SELECT pg_drop_replication_slot('$slot') FROM pg_replication_slots WHERE slot_name='$slot'"
+    if [[ -n "$primary_container" ]]; then
+      primary_network="$(env_value "$TARGET/.env" FOD_NETWORK)" || fail "Missing primary network metadata"
+      docker run --rm --network "$primary_network" --env-file "$TARGET/.env" --entrypoint /bin/sh "$pg_image" -c \
+        'export PGPASSWORD="$FOD_REPLICATION_PASSWORD"; exec /opt/postgresql-custom/bin/psql -Xw -v ON_ERROR_STOP=1 -h "$FOD_PRIMARY_HOST" -p "$FOD_PRIMARY_PORT" -U "$FOD_REPLICATION_USER" -d postgres -Atqc "$1"' sh "$query" >/dev/null ||
+        fail "Cannot release replica slot $slot on $primary_container. Replica container was preserved"
+    else
+      docker run --rm --network "$NETWORK" --env-file "$TARGET/.env" --entrypoint /bin/sh "$pg_image" -c \
+        'export PGPASSWORD="$FOD_REPLICATION_PASSWORD"; exec /opt/postgresql-custom/bin/psql -Xw -v ON_ERROR_STOP=1 -h "$FOD_PRIMARY_HOST" -p "$FOD_PRIMARY_PORT" -U "$FOD_REPLICATION_USER" -d postgres -Atqc "$1"' sh "$query" >/dev/null ||
+        fail "Cannot release replica slot $slot on $host. Replica container was preserved"
+    fi
+  }
   if [[ "$ACTION" == uninstall ]]; then
+    stored_mode="$(env_value "$TARGET/.env" FOD_PG_MODE || true)"
+    if [[ "$stored_mode" == slave && "$NETWORK_EXPLICIT" == 0 ]]; then
+      NETWORK="$(env_value "$TARGET/.env" FOD_NETWORK)" || fail "Missing saved PostgreSQL network"
+    fi
     if (( APPLY )); then
       (( EUID == 0 )) || fail "uninstall pg --apply requires root"
       exec 8>"$LOCK_FILE" || fail "Cannot open installer lock"
       flock -n 8 || fail "Another FOD installation is in progress"
     fi
     info "UNINSTALL PLAN: PostgreSQL container=$PG_CONTAINER target=$TARGET"
+    stored_mode="$(env_value "$TARGET/.env" FOD_PG_MODE || true)"
+    if [[ "$stored_mode" == master || "$stored_mode" == slave ]]; then
+      if (( ! explicit_container )); then
+        PG_CONTAINER="$(env_value "$TARGET/.env" FOD_PG_CONTAINER)" || fail "Missing saved PostgreSQL container name"
+      fi
+      if (( ! NETWORK_EXPLICIT )); then
+        NETWORK="$(env_value "$TARGET/.env" FOD_NETWORK || true)"
+        [[ -n "$NETWORK" ]] || NETWORK=fod-pg-network
+      fi
+    fi
     names="$(docker ps -a --format '{{.Names}}')" || fail "Cannot list containers"
     if ! grep -Fxq "$PG_CONTAINER" <<<"$names"; then
       info "Container $PG_CONTAINER does not exist. Nothing to remove. Directories, networks, and volumes are preserved."
@@ -255,6 +396,7 @@ if [[ "$component" == pg ]]; then
     info "State=$state. Only the container will be removed. Data, configuration, and network are preserved."
     (( APPLY )) || exit 0
     [[ "$state" == exited || "$state" == created ]] || fail "PostgreSQL is not stopped"
+    drop_replica_slot
     docker rm "$id" || fail "Cannot remove PostgreSQL container"
     info "UNINSTALL: PASS (PostgreSQL)"
     exit 0
@@ -263,9 +405,30 @@ if [[ "$component" == pg ]]; then
     info "INIT: container=$PG_CONTAINER database=$PG_DATABASE schema=fod"
     (( EUID == 0 )) || fail "init pg requires root"
     if (( ! DRY_RUN )); then APPLY=1; fi
-  else
-    info "PLAN: PostgreSQL 18.7 (32 KiB) target=$TARGET container=$PG_CONTAINER network=$NETWORK database=$PG_DATABASE user=$PG_USER"
-    info "Creates a new PostgreSQL server without an FOD schema. Use --apply --start to resume a matching container in created state. Existing volumes are never attached."
+  fi
+  if [[ "$ACTION" == install && "$PG_MODE" == slave ]]; then
+    if [[ -n "$PRIMARY_CONTAINER" ]]; then
+      PRIMARY_HOST=$PRIMARY_CONTAINER
+      load_replication_credentials managed
+    elif (( PRIMARY_TARGET_EXPLICIT )); then
+      load_replication_credentials managed
+    else
+      load_replication_credentials external
+    fi
+    canonical_slave_target="$(realpath -m -- "$TARGET")" || fail "Cannot resolve slave target"
+    replica_key="$(printf '%s' "$canonical_slave_target" | sha256sum | cut -c1-16)" || fail "Cannot compute replica slot identity"
+    REPLICA_SLOT="fod_replica_${replica_key}"
+    if [[ -n "$PRIMARY_CONTAINER" ]] || (( PRIMARY_TARGET_EXPLICIT )); then
+      [[ "$(realpath -m -- "$TARGET")" != "$(realpath -m -- "$PRIMARY_TARGET")" ]] || fail "Slave target must differ from its primary target"
+    fi
+  fi
+  if [[ "$ACTION" == install ]]; then
+    info "PLAN: PostgreSQL 18.7 (32 KiB) mode=$PG_MODE target=$TARGET container=$PG_CONTAINER network=$NETWORK database=$PG_DATABASE user=$PG_USER"
+    case "$PG_MODE" in
+      standalone) info "Creates a standalone PostgreSQL server without replication configuration." ;;
+      master) info "Prepares a replication primary with a shared replication account and capacity for up to 32 slaves." ;;
+      slave) info "Creates a read-only streaming replica from $PRIMARY_HOST:$PRIMARY_PORT using slot $REPLICA_SLOT." ;;
+    esac
   fi
   if (( APPLY )); then
     (( EUID == 0 )) || fail "--apply requires root"
@@ -274,6 +437,9 @@ if [[ "$component" == pg ]]; then
   fi
   names="$(docker ps -a --format '{{.Names}}')" || fail "Docker is unavailable"
   pg_check='PGPASSWORD="$POSTGRES_PASSWORD" /opt/postgresql-custom/bin/psql -Xw -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "SHOW block_size" | grep -Fxq 32768'
+  if [[ "$PG_MODE" == slave ]]; then
+    pg_check="$pg_check && PGPASSWORD=\"\$POSTGRES_PASSWORD\" /opt/postgresql-custom/bin/psql -Xw -h 127.0.0.1 -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -Atqc 'SELECT pg_is_in_recovery()' | grep -Fxq t"
+  fi
   prepare_pg_data() {
     # Uzyj konta z przypietego obrazu, takze przy mapowaniu UID przez Dockera.
     # Nie montuj .env ani pozostalych plikow instalacji w kontenerze pomocniczym.
@@ -295,7 +461,11 @@ if [[ "$component" == pg ]]; then
     docker exec "$pg_id" /opt/postgresql-custom/bin/pg_config --configure | grep -F -- '--with-blocksize=32' >/dev/null || fail "PostgreSQL build does not use 32 KiB pages"
     for _ in {1..60}; do
       if docker exec "$pg_id" sh -c "$pg_check" 2>/dev/null; then
-        info "POSTGRESQL: PASS block_size=32768. For a new empty database run sudo ./fod.install init pg with the same PostgreSQL settings."
+        if [[ "$PG_MODE" == slave ]]; then
+          info "POSTGRESQL: PASS (streaming replica, block_size=32768, recovery=true)"
+        else
+          info "POSTGRESQL: PASS block_size=32768. For a new empty database run sudo ./fod.install init pg with the same PostgreSQL settings."
+        fi
         exit 0
       fi
       sleep 2
@@ -325,13 +495,44 @@ if [[ "$component" == pg ]]; then
       fail "Expected one bind from $TARGET/data to /var/lib/postgresql, found count=$mount_count ($pg_mount)"
     [[ -d "$TARGET/data" && ! -L "$TARGET/data" && -f "$TARGET/.env" && ! -L "$TARGET/.env" ]] ||
       fail "Missing or unsafe PostgreSQL installation files"
+    stored_mode="$(env_value "$TARGET/.env" FOD_PG_MODE || true)"
+    [[ -n "$stored_mode" ]] || stored_mode=standalone
+    if [[ "$ACTION" == install && "$stored_mode" != "$PG_MODE" ]]; then
+      fail "Existing PostgreSQL mode is $stored_mode; repeat the command with --mode $stored_mode"
+    fi
     # Porownaj parametry bez wypisywania hasla ani ladowania pliku .env jako kodu.
     grep -Fxq "POSTGRES_DB=$PG_DATABASE" "$TARGET/.env" &&
       grep -Fxq "POSTGRES_USER=$PG_USER" "$TARGET/.env" &&
       grep -Eq '^POSTGRES_PASSWORD=[a-f0-9]{64}$' "$TARGET/.env" &&
       docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$pg_id" |
-        grep -E '^POSTGRES_(DB|USER|PASSWORD)=' | sort | cmp -s - <(sort "$TARGET/.env") ||
+        grep -E '^POSTGRES_(DB|USER|PASSWORD)=' | sort | cmp -s - <(grep -E '^POSTGRES_(DB|USER|PASSWORD)=' "$TARGET/.env" | sort) ||
       fail "PostgreSQL settings do not match the existing installation"
+    if [[ "$stored_mode" == master || "$stored_mode" == slave ]]; then
+      [[ "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$pg_id" | grep -Fx "FOD_PG_MODE=$stored_mode")" == "FOD_PG_MODE=$stored_mode" ]] ||
+        fail "PostgreSQL mode does not match the existing container"
+      while IFS= read -r expected; do
+        [[ -z "$expected" ]] || docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$pg_id" | grep -Fxq "$expected" ||
+          fail "PostgreSQL replication settings do not match the existing container"
+      done < <(grep -E '^(FOD_|PGDATA=|PGPASSWORD=)' "$TARGET/.env")
+      if [[ "$stored_mode" == master ]]; then
+        [[ -f "$TARGET/master-init.sh" && ! -L "$TARGET/master-init.sh" ]] || fail "Missing PostgreSQL master initialization script"
+        cmp -s "$SCRIPT_DIR/installer/postgres/master-init.sh" "$TARGET/master-init.sh" || fail "PostgreSQL master initialization script was changed"
+      elif [[ "$stored_mode" == slave ]]; then
+        [[ -f "$TARGET/replica-entrypoint.sh" && ! -L "$TARGET/replica-entrypoint.sh" ]] || fail "Missing PostgreSQL replica entrypoint"
+        cmp -s "$SCRIPT_DIR/installer/postgres/replica-entrypoint.sh" "$TARGET/replica-entrypoint.sh" || fail "PostgreSQL replica entrypoint was changed"
+      fi
+    fi
+    if [[ "$stored_mode" == master ]]; then
+      stored_publish="$(env_value "$TARGET/.env" FOD_PG_PUBLISH_PORT || true)"
+      stored_bind="$(env_value "$TARGET/.env" FOD_PG_BIND_ADDRESS || true)"
+      port_bindings="$(docker inspect -f '{{json .HostConfig.PortBindings}}' "$pg_id")" || fail "Cannot inspect PostgreSQL published port"
+      if [[ -n "$stored_publish" ]]; then
+        [[ "$port_bindings" == *"\"HostIp\":\"$stored_bind\""* && "$port_bindings" == *"\"HostPort\":\"$stored_publish\""* ]] ||
+          fail "PostgreSQL published port does not match the saved settings"
+      else
+        [[ "$port_bindings" == '{}' || "$port_bindings" == null ]] || fail "Unexpected published PostgreSQL port"
+      fi
+    fi
     if [[ "$ACTION" == init ]]; then
       init_pg_schema
       exit 0
@@ -345,7 +546,43 @@ if [[ "$component" == pg ]]; then
   (( ! REPAIR_PG )) || fail "No existing PostgreSQL container to repair"
   networks="$(docker network ls --format '{{.Name}}')" || fail "Cannot list networks"
   net_id=
-  if grep -Fxq "$NETWORK" <<<"$networks"; then
+  if [[ "$PG_MODE" == slave && -n "$PRIMARY_CONTAINER" ]]; then
+    [[ -d "$PRIMARY_TARGET" && "$PRIMARY_TARGET" == "$(realpath -m -- "$PRIMARY_TARGET")" ]] || fail "Invalid primary target"
+    grep -Fxq "$PRIMARY_CONTAINER" <<<"$names" || fail "Primary container $PRIMARY_CONTAINER is not present"
+    grep -Fxq "$NETWORK" <<<"$networks" || fail "Primary network $NETWORK is missing"
+    metadata="$(docker network inspect -f '{{.Id}}|{{.Name}}|{{.Driver}}|{{.Scope}}|{{with index .Labels "org.fod.install.pg"}}{{.}}{{end}}' "$NETWORK")" ||
+      fail "Cannot inspect primary network $NETWORK"
+    IFS='|' read -r net_id network_name driver scope network_owner <<<"$metadata"
+    [[ "$net_id" =~ ^[a-f0-9]{64}$ && "$network_name" == "$NETWORK" && "$driver" == bridge && "$scope" == local &&
+       ( "$network_owner" == "$PRIMARY_TARGET" || ( -z "$network_owner" && "$NETWORK" == fod-pg-network ) ) ]] ||
+      fail "Network $NETWORK is not the FOD network owned by primary target $PRIMARY_TARGET"
+    primary_network="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$PRIMARY_CONTAINER")" || fail "Cannot inspect primary network attachment"
+    [[ "$primary_network" == "$net_id" || "$primary_network" == "$NETWORK" ]] || fail "Primary container is not attached to $NETWORK"
+    primary_identity="$(docker inspect -f '{{.Config.Image}}|{{json .Config.Cmd}}|{{len .Mounts}}|{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}{{end}}' "$PRIMARY_CONTAINER")" || fail "Cannot inspect primary container identity"
+    [[ "$primary_identity" == "$pg_image|[\"postgres\",\"-c\",\"wal_level=replica\",\"-c\",\"max_wal_senders=64\",\"-c\",\"max_replication_slots=32\",\"-c\",\"max_slot_wal_keep_size=4GB\"]|1|bind|$PRIMARY_TARGET/data|/var/lib/postgresql" ]] ||
+      fail "Primary container does not match the managed replication configuration"
+    primary_publish="$(env_value "$PRIMARY_TARGET/.env" FOD_PG_PUBLISH_PORT || true)"
+    primary_bind="$(env_value "$PRIMARY_TARGET/.env" FOD_PG_BIND_ADDRESS || true)"
+    primary_ports="$(docker inspect -f '{{json .HostConfig.PortBindings}}' "$PRIMARY_CONTAINER")" || fail "Cannot inspect primary published port"
+    if [[ -n "$primary_publish" ]]; then
+      [[ "$primary_ports" == *"\"HostIp\":\"$primary_bind\""* && "$primary_ports" == *"\"HostPort\":\"$primary_publish\""* ]] ||
+        fail "Primary published port does not match its saved settings"
+    else
+      [[ "$primary_ports" == '{}' || "$primary_ports" == null ]] || fail "Primary has an unexpected published port"
+    fi
+    [[ -f "$PRIMARY_TARGET/master-init.sh" && ! -L "$PRIMARY_TARGET/master-init.sh" ]] || fail "Missing primary replication initialization script"
+    cmp -s "$SCRIPT_DIR/installer/postgres/master-init.sh" "$PRIMARY_TARGET/master-init.sh" || fail "Primary replication initialization script was changed"
+    primary_env="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$PRIMARY_CONTAINER")" || fail "Cannot inspect primary credentials"
+    grep -E '^POSTGRES_(DB|USER|PASSWORD)=' <<<"$primary_env" | sort | cmp -s - <(grep -E '^POSTGRES_(DB|USER|PASSWORD)=' "$PRIMARY_TARGET/.env" | sort) ||
+      fail "Primary container credentials do not match its saved environment"
+    while IFS= read -r expected; do
+      [[ -z "$expected" ]] || grep -Fxq "$expected" <<<"$primary_env" || fail "Primary replication settings do not match its saved environment"
+    done < <(grep -E '^(FOD_|PGDATA=|PGPASSWORD=)' "$PRIMARY_TARGET/.env")
+    if (( APPLY && START )); then
+      [[ "$(docker inspect -f '{{.State.Running}}' "$PRIMARY_CONTAINER")" == true ]] || fail "Primary container $PRIMARY_CONTAINER is not running"
+    fi
+    info "Using primary FOD network: $NETWORK"
+  elif grep -Fxq "$NETWORK" <<<"$networks"; then
     metadata="$(docker network inspect -f '{{.Id}}|{{.Name}}|{{.Driver}}|{{.Scope}}|{{len .Containers}}|{{with index .Labels "com.docker.compose.project"}}{{.}}{{end}}|{{with index .Labels "com.docker.compose.network"}}{{.}}{{end}}|{{with index .Labels "org.fod.install.pg"}}{{.}}{{end}}' "$NETWORK")" ||
       fail "Cannot verify network $NETWORK"
     net_id="${metadata%%|*}"
@@ -373,17 +610,51 @@ if [[ "$component" == pg ]]; then
   mkdir -m 0700 -- "$TARGET" || fail "Cannot create $TARGET"
   mkdir -- "$TARGET/data" || fail "Cannot create data directory"
   prepare_pg_data
-  printf 'POSTGRES_DB=%s\nPOSTGRES_USER=%s\nPOSTGRES_PASSWORD=%s\n' "$PG_DATABASE" "$PG_USER" "$password" > "$TARGET/.env" || fail "Cannot write .env"
+  case "$PG_MODE" in
+    standalone)
+      printf 'POSTGRES_DB=%s\nPOSTGRES_USER=%s\nPOSTGRES_PASSWORD=%s\n' "$PG_DATABASE" "$PG_USER" "$password" > "$TARGET/.env" || fail "Cannot write .env" ;;
+    master)
+      repl_password="$(openssl rand -hex 32)" || fail "Cannot generate replication password"
+      cp "$SCRIPT_DIR/installer/postgres/master-init.sh" "$TARGET/master-init.sh" || fail "Cannot prepare PostgreSQL master initialization"
+      chmod 0644 "$TARGET/master-init.sh"
+      printf 'POSTGRES_DB=%s\nPOSTGRES_USER=%s\nPOSTGRES_PASSWORD=%s\nFOD_PG_MODE=master\nFOD_PG_CONTAINER=%s\nFOD_REPLICATION_USER=fod_repl\nFOD_REPLICATION_PASSWORD=%s\nFOD_NETWORK=%s\n' \
+        "$PG_DATABASE" "$PG_USER" "$password" "$PG_CONTAINER" "$repl_password" "$NETWORK" > "$TARGET/.env" || fail "Cannot write .env"
+      if [[ -n "$PG_PUBLISH_PORT" ]]; then
+        printf 'FOD_PG_PUBLISH_PORT=%s\nFOD_PG_BIND_ADDRESS=%s\n' "$PG_PUBLISH_PORT" "$PG_BIND_ADDRESS" >> "$TARGET/.env"
+      fi
+      unset repl_password ;;
+    slave)
+      cp "$SCRIPT_DIR/installer/postgres/replica-entrypoint.sh" "$TARGET/replica-entrypoint.sh" || fail "Cannot prepare PostgreSQL replica entrypoint"
+      chmod 0644 "$TARGET/replica-entrypoint.sh"
+      printf 'POSTGRES_DB=%s\nPOSTGRES_USER=%s\nPOSTGRES_PASSWORD=%s\nPGPASSWORD=%s\nPGDATA=/var/lib/postgresql/18/docker\nFOD_PG_MODE=slave\nFOD_PG_CONTAINER=%s\nFOD_REPLICATION_USER=%s\nFOD_REPLICATION_PASSWORD=%s\nFOD_PRIMARY_HOST=%s\nFOD_PRIMARY_PORT=%s\nFOD_REPLICA_SLOT=%s\nFOD_NETWORK=%s\n' \
+        "$PRIMARY_DB" "$PRIMARY_PG_USER" "$PRIMARY_PG_PASSWORD" "$REPL_PASSWORD" "$PG_CONTAINER" "$REPL_USER" "$REPL_PASSWORD" "$PRIMARY_HOST" "$PRIMARY_PORT" "$REPLICA_SLOT" "$NETWORK" > "$TARGET/.env" || fail "Cannot write .env"
+      if [[ -n "$PRIMARY_CONTAINER" ]]; then
+        printf 'FOD_PRIMARY_CONTAINER=%s\n' "$PRIMARY_CONTAINER" >> "$TARGET/.env"
+      fi ;;
+  esac
   unset password
   if [[ -z "$net_id" ]]; then
     net_id="$(docker network create --label "org.fod.install.pg=$TARGET" "$NETWORK")" || fail "Cannot create network"
   fi
-  [[ "$(docker network inspect -f '{{len .Containers}}' "$net_id")" == 0 ]] ||
-    fail "Network $NETWORK disappeared or became occupied. Preserved $TARGET"
-  pg_id="$(docker create --name "$PG_CONTAINER" --network "$net_id" --network-alias primary \
-    --restart unless-stopped --env-file "$TARGET/.env" --mount "type=bind,src=$TARGET/data,dst=/var/lib/postgresql" \
-    --health-cmd "$pg_check" --health-interval 3s --health-timeout 5s --health-retries 30 "$pg_image")" ||
-    fail "Cannot create container. Preserved $TARGET and network $NETWORK"
+  if [[ "$PG_MODE" != slave || -z "$PRIMARY_CONTAINER" ]]; then
+    [[ "$(docker network inspect -f '{{len .Containers}}' "$net_id")" == 0 ]] ||
+      fail "Network $NETWORK disappeared or became occupied. Preserved $TARGET"
+  fi
+  create_args=(--name "$PG_CONTAINER" --network "$net_id")
+  if [[ "$PG_MODE" != slave ]]; then create_args+=(--network-alias primary); fi
+  create_args+=(--restart unless-stopped --env-file "$TARGET/.env" --mount "type=bind,src=$TARGET/data,dst=/var/lib/postgresql")
+  case "$PG_MODE" in
+    master)
+      create_args+=(--mount "type=bind,src=$TARGET/master-init.sh,dst=/docker-entrypoint-initdb.d/10-fod-replication.sh,readonly")
+      if [[ -n "$PG_PUBLISH_PORT" ]]; then create_args+=(--publish "$PG_BIND_ADDRESS:$PG_PUBLISH_PORT:5432"); fi
+      create_args+=(--health-cmd "$pg_check" --health-interval 3s --health-timeout 5s --health-retries 30 "$pg_image" postgres -c wal_level=replica -c max_wal_senders=64 -c max_replication_slots=32 -c max_slot_wal_keep_size=4GB) ;;
+    slave)
+      create_args+=(--mount "type=bind,src=$TARGET/replica-entrypoint.sh,dst=/usr/local/bin/fod-install-replica-entrypoint.sh,readonly")
+      create_args+=(--health-cmd "$pg_check" --health-interval 3s --health-timeout 5s --health-retries 120 --health-start-period 10s --entrypoint /bin/sh "$pg_image" /usr/local/bin/fod-install-replica-entrypoint.sh) ;;
+    standalone)
+      create_args+=(--health-cmd "$pg_check" --health-interval 3s --health-timeout 5s --health-retries 30 "$pg_image") ;;
+  esac
+  pg_id="$(docker create "${create_args[@]}")" || fail "Cannot create container. Preserved $TARGET and network $NETWORK"
   info "Created $PG_CONTAINER. Credentials are in $TARGET/.env"
   if (( START )); then
     start_pg

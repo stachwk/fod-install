@@ -352,7 +352,17 @@ cat > "$BIN/docker" <<'MOCK'
 case "$1 $2" in
   'ps -a') echo "${occupied:-}" ;;
   'network ls') echo fod-pg-network ;;
-  'network inspect') printf '%064d|fod-pg-network|%s|local|%s|||\n' 1 "${network_driver:-bridge}" "${members:-0}" ;;
+  'network inspect')
+    if [[ "$*" != *'{{len .Containers}}'* ]]; then printf '%064d|fod-pg-network|bridge|local|%s\n' 1 "$primary_target"
+    else printf '%064d|fod-pg-network|%s|local|%s|||\n' 1 "${network_driver:-bridge}" "${members:-0}"; fi ;;
+  inspect*)
+    case "$*" in
+      *HostConfig.NetworkMode*) printf '%064d\n' 1 ;;
+      *HostConfig.PortBindings*) echo '{}' ;;
+      *Config.Image*) printf 'ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|["postgres","-c","wal_level=replica","-c","max_wal_senders=64","-c","max_replication_slots=32","-c","max_slot_wal_keep_size=4GB"]|1|bind|%s/data|/var/lib/postgresql\n' "$primary_target" ;;
+      *'.Config.Env'*) cat "$primary_target/.env" ;;
+      *) exit 99 ;;
+    esac ;;
   *) exit 99 ;;
 esac
 MOCK
@@ -364,7 +374,44 @@ PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall pg --target "$TMP/pg" >"$TMP/out
 grep -Fq 'Nothing to remove' "$TMP/out"
 output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --target "$TMP/pg")"
 grep -Fq 'PostgreSQL 18.7 (32 KiB)' <<<"$output"
+grep -Fq 'mode=standalone' <<<"$output"
 [[ ! -e "$TMP/pg" ]]
+if PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode unknown --target "$TMP/pg-bad-mode" >"$TMP/out" 2>&1; then exit 1; fi
+grep -Fq 'Unknown PostgreSQL mode' "$TMP/out"
+if PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode slave --target "$TMP/pg-bad-slave" --primary-host db.example.net >"$TMP/out" 2>&1; then exit 1; fi
+grep -Fq 'requires --primary-target or --replication-env-file' "$TMP/out"
+cat > "$TMP/replication.env" <<'EOF'
+POSTGRES_DB=foddbname
+POSTGRES_USER=foduser
+POSTGRES_PASSWORD=0123456789abcdef0123456789abcdef
+FOD_REPLICATION_USER=fod_repl
+FOD_REPLICATION_PASSWORD=abcdef0123456789abcdef0123456789
+EOF
+chmod 600 "$TMP/replication.env"
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode slave --target "$TMP/pg-slave-1" --network fod-remote --primary-host db.example.net --primary-port 55432 --replication-env-file "$TMP/replication.env")"
+grep -Fq 'mode=slave' <<<"$output"
+grep -Fq 'db.example.net:55432' <<<"$output"
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode master --target "$TMP/pg-master")"
+grep -Fq 'mode=master' <<<"$output"
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode master --target "$TMP/pg-published-master" --publish-port 55432 --bind-address 0.0.0.0)"
+grep -Fq 'mode=master' <<<"$output"
+if PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode slave --target "$TMP/pg-bad-publish" --primary-host db.example.net --replication-env-file "$TMP/replication.env" --publish-port 5432 >"$TMP/out" 2>&1; then exit 1; fi
+grep -Fq 'require --mode master' "$TMP/out"
+mkdir -p "$TMP/local-master/data"
+cat > "$TMP/local-master/.env" <<'EOF'
+POSTGRES_DB=foddbname
+POSTGRES_USER=foduser
+POSTGRES_PASSWORD=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+FOD_PG_MODE=master
+FOD_PG_CONTAINER=fod-pg-primary-1
+FOD_REPLICATION_USER=fod_repl
+FOD_REPLICATION_PASSWORD=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+FOD_NETWORK=fod-pg-network
+EOF
+cp "$ROOT/installer/postgres/master-init.sh" "$TMP/local-master/master-init.sh"
+primary_target="$TMP/local-master" occupied=fod-pg-primary-1 output="$(primary_target="$TMP/local-master" occupied=fod-pg-primary-1 PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode slave --target "$TMP/pg-local-slave" --primary-container fod-pg-primary-1 --primary-target "$TMP/local-master")"
+grep -Fq 'mode=slave' <<<"$output"
+grep -Fq 'Using primary FOD network' <<<"$output"
 if "$ROOT/fod.install" install pg --in-place >"$TMP/out" 2>&1; then exit 1; fi
 if (( EUID == 0 )); then
   cat > "$BIN/docker" <<'MOCK'
@@ -383,6 +430,7 @@ case "$1" in
   network)
     case "$2" in
       ls) echo fod-pg-network ;;
+      create) printf '%064d\n' 3 ;;
       inspect)
         if [[ "$4" == '{{.Id}}' ]]; then printf '%064d\n' 1; exit 0; fi
         if [[ "$*" == *'.Id'* ]]; then printf '%064d|fod-pg-network|bridge|local|0|||\n' 1
@@ -430,6 +478,20 @@ MOCK
   grep -Eq '^POSTGRES_PASSWORD=[a-f0-9]{64}$' "$TMP/pg/.env"
   grep -Fxq create "$LOG"
   grep -Fxq start "$LOG"
+  export test_pg_data="$TMP/pg-master/data"
+  PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode master --target "$TMP/pg-master" --apply >"$TMP/out"
+  grep -Fq 'Created fod-pg-primary-1' "$TMP/out"
+  grep -Fxq 'FOD_PG_MODE=master' "$TMP/pg-master/.env"
+  grep -Eq '^FOD_REPLICATION_PASSWORD=[a-f0-9]{64}$' "$TMP/pg-master/.env"
+  [[ -f "$TMP/pg-master/master-init.sh" ]]
+  export test_pg_data="$TMP/pg-slave-1/data"
+  PATH="$BIN:$PATH" "$ROOT/fod.install" install pg --mode slave --target "$TMP/pg-slave-1" --network fod-remote --primary-host db.example.net --primary-port 55432 --replication-env-file "$TMP/replication.env" --apply >"$TMP/out"
+  grep -Fq 'Created fod-pg-slave-1-' "$TMP/out"
+  grep -Fxq 'FOD_PG_MODE=slave' "$TMP/pg-slave-1/.env"
+  grep -Fq 'FOD_PRIMARY_HOST=db.example.net' "$TMP/pg-slave-1/.env"
+  grep -Eq '^FOD_REPLICA_SLOT=fod_replica_[a-f0-9]{16}$' "$TMP/pg-slave-1/.env"
+  [[ -f "$TMP/pg-slave-1/replica-entrypoint.sh" ]]
+  export test_pg_data="$TMP/pg/data"
   # Wznowienie korzysta z istniejacego kontenera i zachowuje dane logowania.
   (
     export occupied=fod-pg-primary-1 pg_fixture="$TMP/pg" PATH="$BIN:$PATH"
