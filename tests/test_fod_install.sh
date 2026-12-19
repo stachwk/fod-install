@@ -56,6 +56,10 @@ unit_b="$(sed -n 's/.* units=\([^ ]*\).*/\1/p' <<<"$readonly_output")"
 [[ "$unit_a" == "$(sed -n 's/.* units=\([^ ]*\).*/\1/p' <<<"$(PATH="$BIN:$PATH" "$ROOT/fod.install" --target "$TMP/new-target" --mount-dir "$TMP/new-mount")")" ]]
 grep -Eq 'units=fod-compose-[a-f0-9]{16}\.service,fod-mount-propagation-[a-f0-9]{16}\.service' <<<"$output"
 grep -Eq 'units=fod-compose-[a-f0-9]{16}\.service,fod-mount-propagation-[a-f0-9]{16}\.service' <<<"$readonly_output"
+ln -s "$TMP" "$TMP/alias-parent"
+alias_plan="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --target "$TMP/alias-parent/fresh-target" --mount-dir "$TMP/alias-mount")"
+canonical_plan="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --target "$TMP/fresh-target" --mount-dir "$TMP/canonical-mount")"
+[[ "$(sed -n 's/.* units=\([^ ]*\).*/\1/p' <<<"$alias_plan")" == "$(sed -n 's/.* units=\([^ ]*\).*/\1/p' <<<"$canonical_plan")" ]]
 output_access="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$TMP/new-target" --mount-dir "$TMP/new-mount" --allow-other)"
 grep -Fq 'allow_other=true' <<<"$output_access"
 if "$ROOT/fod.install" install pg --allow-other >"$TMP/out" 2>&1; then exit 1; fi
@@ -99,12 +103,20 @@ cp "$ROOT/installer/templates/docker/3.5.28/.env.example" "$TMP/in-place/.env"
 cp "$ROOT/installer/templates/docker/3.5.28/fod.ini.example" "$TMP/in-place/fod.ini"
 sed -i 's/^FOD_PG_DATABASE=.*/FOD_PG_DATABASE=foddbname/; s/^FOD_PG_USER=.*/FOD_PG_USER=foduser/' "$TMP/in-place/.env"
 sed -i 's/^dbname =.*/dbname = foddbname/; s/^user =.*/user = foduser/' "$TMP/in-place/fod.ini"
+sed -i '/^allow_other =/a force_read_only = true' "$TMP/in-place/fod.ini"
 cp "$TMP/in-place/.env" "$TMP/env.before"
 cp "$TMP/in-place/fod.ini" "$TMP/ini.before"
 output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --in-place --target "$TMP/in-place" --mount-dir "$TMP/mount-base" --pg-database foddbname --pg-user foduser)"
 grep -Fq "$TMP/mount-base/fod-3-5-28/" <<<"$output"
+grep -Fq 'mode=readonly' <<<"$output"
+sed -i '/^force_read_only = true$/d' "$TMP/in-place/fod.ini"
+preserved_mode="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --in-place --target "$TMP/in-place" --mount-dir "$TMP/mount-base" --pg-database foddbname --pg-user foduser)"
+grep -Fq 'mode=preserved' <<<"$preserved_mode"
+sed -i '/^allow_other =/a force_read_only = true' "$TMP/in-place/fod.ini"
 cmp "$TMP/env.before" "$TMP/in-place/.env"
 cmp "$TMP/ini.before" "$TMP/in-place/fod.ini"
+legacy_mode="$(PATH="$BIN:$PATH" "$ROOT/fod.install" install client --mode docker --in-place --target "$TMP/in-place" --mount-dir "$TMP/mount-base" --pg-database foddbname --pg-user foduser)"
+grep -Fq 'mode=readonly' <<<"$legacy_mode"
 
 # Bledne parametry musza zostac odrzucone przed uruchomieniem Dockera.
 reject_client_options() {
@@ -121,10 +133,14 @@ reject_client_options "planning only" --pg-host pg.example.test --apply
 reject_client_options "Invalid PostgreSQL port" --pg-port 18446744073709551617
 reject_client_options "Unsupported characters" --mount-dir '/srv/fod/$client'
 
+if PATH="$BIN:$PATH" "$ROOT/fod.install" install client --in-place --mode readwrite --target "$TMP/in-place" >"$TMP/out" 2>&1; then
+  echo 'readonly in-place unexpectedly passed' >&2; exit 1
+fi
+grep -Fq -- 'cannot change the mode of an --in-place installation' "$TMP/out"
 if PATH="$BIN:$PATH" "$ROOT/fod.install" install client --in-place --mode readonly --target "$TMP/in-place" >"$TMP/out" 2>&1; then
   echo 'readonly in-place unexpectedly passed' >&2; exit 1
 fi
-grep -Fq -- '--mode is only supported for a new client target' "$TMP/out"
+grep -Fq -- 'cannot change the mode of an --in-place installation' "$TMP/out"
 
 # An explicit remote PostgreSQL target is read-only and mocked.
 output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode readwrite --target "$TMP/remote-target" --mount-dir "$TMP/remote-mount" --pg-host pg.example.test --pg-user foduser)"
@@ -279,6 +295,10 @@ grep -Fq 'STATUS: PREPARED' <<<"$output"
   grep -Fq "Orphaned units" "$TMP/out"
   if unit_state=active "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
   if existing_client="fod-client-old|fod|$TMP/missing" "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+  if existing_client='fod-client-unknown|fod|' "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+  grep -Fq 'Cannot establish ownership' "$TMP/out"
+  if existing_client='some-container|fod|' "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+  grep -Fq 'Cannot establish ownership' "$TMP/out"
   # Inne klienty nie blokuja czyszczenia obcych osieroconych jednostek.
   existing_client='fod-client-other|fod|/opt/another' "${cleanup[@]}" --dry-run >"$TMP/out"
   cp "$TMP/mountinfo" "$TMP/original"

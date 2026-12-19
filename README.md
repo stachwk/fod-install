@@ -12,7 +12,7 @@ cd ~/git/fod-install
 ./fod.install --help
 ```
 
-The default client version is FOD 3.5.28. Version 3.5.27 is also available. The installer is Docker-only. Client mode defaults to `readwrite`; use `--mode readonly` for a client that rejects filesystem writes. `--mode native` remains unsupported.
+The default client version is FOD 3.5.28. Version 3.5.27 is also available. The installer is Docker-only. Client mode defaults to `readwrite`; use `--mode readonly` for a client that rejects filesystem writes. The former `--mode docker` value remains accepted as a `readwrite` alias. `--mode native` remains unsupported.
 
 ## Install an FOD client
 
@@ -23,7 +23,7 @@ sudo ./fod.install install client --target /opt/fod-client-readwrite-01 \
   --pg-container fod-pg-primary-1 --network fod-pg-network
 ```
 
-A new client gets a unique mount path under `/srv/fod/mounts/fod/<project>/<session>`. Use `--mount-dir` to provide an exact unused path. The default target is `/opt/fod`. For an existing managed target, use `--in-place`. This preserves `.env`, `fod.ini`, and `compose.yaml` while creating a versioned client configuration.
+A new client gets a unique mount path under `/srv/fod/mounts/fod/<project>/<session>`. Use `--mount-dir` to provide an exact unused path. The default target is `/opt/fod`. For an existing managed target, use `--in-place`. This preserves `.env`, `fod.ini`, and `compose.yaml` while creating a versioned client configuration. The legacy `--mode docker` alias is accepted with `--in-place` and preserves the existing FOD mode; explicit `--mode readwrite` or `--mode readonly` is rejected there. The plan reports the mode found in `[fod] force_read_only`; if it cannot determine it, it reports `mode=preserved`.
 
 Client target and mount paths support ASCII letters, digits, dots, underscores, hyphens and slashes. For an in-place installation, the installer uses `FOD_PG_PASSWORD` from the existing environment file and recognizes the legacy `POSTGRES_PASSWORD` key when the client key is absent.
 
@@ -55,7 +55,8 @@ a normal file creation attempt on the mounted FOD path fails.
 ## Multiple client instances on one host
 
 New installations use two systemd units uniquely and deterministically named
-for their canonical `--target` directory:
+from the resolved `--target` directory (equivalent path spellings produce the
+same unit identity):
 
 - `fod-compose-<target-hash>.service`
 - `fod-mount-propagation-<target-hash>.service`
@@ -65,7 +66,9 @@ when two directories have the same basename. Each client has its own
 container and mount while sharing the PostgreSQL database. `readwrite` and
 `readonly` clients can run independently. The legacy `/opt/fod` deployment
 using `fod-compose.service` and `fod-mount-propagation.service` is
-recognized without renaming or stopping those services. The installer does
+recognized without renaming or stopping those services. For an older installation,
+continue using the exact target spelling recorded in its unit `WorkingDirectory`.
+The installer does
 not touch `fod-docker-deploy.service`.
 
 Example for an additional read-only client:
@@ -180,9 +183,10 @@ sudo ./fod.install uninstall client --target /opt/fod --orphaned-units --dry-run
 sudo ./fod.install uninstall client --target /opt/fod --orphaned-units --apply
 ```
 
-This mode requires an inactive or failed Compose unit, no matching Docker
-client (including stopped containers), and no active or ambiguous mount
-at the recorded path. It backs up the unit files, disables them and removes
+This mode requires an inactive or failed Compose unit, no container belonging
+to the target, no FOD container with unknown ownership, and no active or
+ambiguous mount at the recorded path. Containers clearly belonging to another
+installation do not block cleanup. It backs up the unit files, disables them and removes
 them from systemd. It preserves bind mounts, containers and database files.
 If the installation directory is temporarily unavailable, restore access
 to it before deciding whether the units are obsolete.

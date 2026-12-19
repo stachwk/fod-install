@@ -46,6 +46,7 @@ HELP
 
 CLIENT_MODE=readwrite
 MODE_EXPLICIT=0
+LEGACY_DOCKER_MODE=0
 VERSION=3.5.28
 TARGET=/opt/fod
 explicit_mount=0
@@ -135,14 +136,16 @@ done
 TARGET_FINAL="$TARGET"
 if [[ "$ACTION" == configure && -z "$ACCESS" ]]; then fail "Select --allow-other or --no-allow-other"; fi
 if (( IN_PLACE )) && [[ -n "$ACCESS" ]]; then fail "Use configure client to change existing access"; fi
-if (( IN_PLACE && MODE_EXPLICIT )); then fail "--mode is only supported for a new client target, not --in-place"; fi
 (( ! DRY_RUN || ! APPLY )) || fail "--dry-run cannot be combined with --apply"
 case "$CLIENT_MODE" in
   readwrite|readonly) ;;
-  docker) CLIENT_MODE=readwrite ;; # zgodnosc z wczesniejszym CLI
+  docker) CLIENT_MODE=readwrite; LEGACY_DOCKER_MODE=1 ;; # zgodnosc z wczesniejszym CLI
   native) fail "No published, verified native FOD $VERSION package" ;;
   *) fail "Unknown client mode: $CLIENT_MODE" ;;
 esac
+if (( IN_PLACE && MODE_EXPLICIT && ! LEGACY_DOCKER_MODE )); then
+  fail "--mode readwrite|readonly cannot change the mode of an --in-place installation"
+fi
 READ_ONLY=false
 [[ "$CLIENT_MODE" == readonly ]] && READ_ONLY=true
 [[ "$TARGET" == /* && "$MOUNT" == /* && "$TARGET" != / && "$MOUNT" != / && "$TARGET" != "$MOUNT" ]] || fail "Target and mount must be different absolute paths"
@@ -396,7 +399,6 @@ client_unit_paths() {
   local canonical
   # unit_key jest wynikiem funkcji, uzywanym takze przez projekt Compose.
   canonical="$(realpath -m -- "$TARGET")" || fail "Cannot resolve client target"
-  [[ "$TARGET" == "$canonical" ]] || fail "Client target must use a canonical path: $TARGET"
   unit_key="$(printf '%s' "$canonical" | sha256sum | cut -c1-16)" || fail "Cannot compute unit identity"
   [[ "$unit_key" =~ ^[0-9a-f]{16}$ ]] || fail "Invalid unit identity"
   client_unit="fod-compose-${unit_key}.service"
@@ -458,7 +460,7 @@ read_installation() {
 }
 
 remove_orphaned_units() {
-  local clients layer state backup
+  local clients layer state backup candidate service directory
   # Brak plikow Compose wyklucza uzycie ExecStop. Nie zatrzymuj klienta w tym trybie.
   [[ ! -e "$TARGET" && ! -L "$TARGET" && -d "${TARGET%/*}" ]] || fail "Expected an absent installation directory: $TARGET"
   [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod" ]] ||
@@ -473,8 +475,16 @@ remove_orphaned_units() {
   clients="$(docker ps -a --format '{{.Names}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.project.working_dir"}}')" ||
     fail "Cannot inspect Docker clients"
   while IFS='|' read -r candidate service directory; do
+    [[ -n "$candidate" ]] || continue
     [[ "$directory" != "$TARGET" ]] ||
       fail "Container $candidate still belongs to $TARGET. Refusing units-only cleanup"
+    # Treat a container as FOD when its Compose service says so or its legacy
+    # name identifies it. Unknown ownership fails closed; explicit other paths
+    # remain eligible for independent cleanup.
+    if [[ "$service" == fod || "$candidate" == fod-client || "$candidate" == fod-client-* ]]; then
+      [[ "$directory" == /* && "$directory" != *'|'* ]] ||
+        fail "Cannot establish ownership of FOD container $candidate. Refusing units-only cleanup"
+    fi
   done <<<"$clients"
   # Bez pliku override identyfikator sesji jest nieznany. Dopuszczamy tylko brak montowania albo pojedynczy bind.
   fs='__unknown_fod_session__'
@@ -765,19 +775,41 @@ CONTAINER_NAME="fod-client-${key}"
 [[ -f "$FOD_INI" ]] || { (( IN_PLACE )) && fail "Existing fod.ini is missing"; }
 
 # Parse the current FOD INI without sourcing or executing its contents.
-ini_dbname= ini_user=
+ini_dbname= ini_user= ini_read_only=
+fod_sections=0 read_only_values=0
 if [[ -f "$FOD_INI" ]]; then
-  in_database=0
+  in_database=0 in_fod=0
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%%#*}"; line="${line%%;*}"
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
-    [[ "$line" == \[*\] ]] && { [[ "$line" == '[database]' ]] && in_database=1 || in_database=0; continue; }
+    [[ "$line" == \[*\] ]] && {
+      [[ "$line" == '[database]' ]] && in_database=1 || in_database=0
+      if [[ "$line" == '[fod]' ]]; then in_fod=1; ((fod_sections+=1)); else in_fod=0; fi
+      continue
+    }
+    if (( in_fod )); then
+      key="${line%%=*}"; value="${line#*=}"
+      key="${key//[[:space:]]/}"; value="${value#"${value%%[![:space:]]*}"}"; value="${value%"${value##*[![:space:]]}"}"
+      if [[ "$key" == force_read_only ]]; then ini_read_only=$value; ((read_only_values+=1)); fi
+    fi
     (( in_database )) || continue
     key="${line%%=*}"; value="${line#*=}"
     key="${key//[[:space:]]/}"; value="${value#"${value%%[![:space:]]*}"}"; value="${value%"${value##*[![:space:]]}"}"
     case "$key" in dbname) ini_dbname=$value ;; user) ini_user=$value ;; esac
   done < "$FOD_INI"
+fi
+MODE_REPORT=$CLIENT_MODE
+if (( IN_PLACE )); then
+  if (( fod_sections == 1 && read_only_values == 1 )); then
+    case "$ini_read_only" in
+      true) MODE_REPORT=readonly ;;
+      false) MODE_REPORT=readwrite ;;
+      *) MODE_REPORT=preserved ;;
+    esac
+  else
+    MODE_REPORT=preserved
+  fi
 fi
 if (( IN_PLACE )); then
   # Zachowaj nazwe zmiennej z istniejacej instalacji, bez odczytu hasla do powloki.
@@ -855,7 +887,7 @@ if (( IN_PLACE )); then
 fi
 
 if (( ! APPLY )); then
-  info "PLAN: target=$TARGET mount=$MOUNT project=$PROJECT network=$NETWORK mode=$CLIENT_MODE allow_other=${ACCESS:-false} units=$client_unit,$mount_unit"
+  info "PLAN: target=$TARGET mount=$MOUNT project=$PROJECT network=$NETWORK mode=$MODE_REPORT allow_other=${ACCESS:-false} units=$client_unit,$mount_unit"
   info "DRY RUN: no files, containers, PostgreSQL instances, or mounts were changed."
   exit 0
 fi
