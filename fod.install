@@ -15,9 +15,9 @@ Usage:
       [--primary-target DIR | --replication-env-file FILE]
       [--publish-port PORT] [--bind-address IP]
       [--pg-database NAME] [--pg-user USER] [--dry-run | --apply [--start [--repair-permissions]]]
-  fod.install install client [--mode readwrite|readonly] [--version X.Y.Z]
+  fod.install install client [--mode readwrite|readonly|docker] [--version X.Y.Z]
       [--target DIR] [--mount-dir DIR] [--in-place]
-      [--pg-container NAME | --pg-host HOST --pg-port PORT --pg-user USER]
+      [--pg-container NAME] [--pg-host HOST] [--pg-port PORT] [--pg-user USER]
       [--pg-database NAME] [--pg-schema NAME] [--network NAME]
       [--allow-other] [--apply] [--start] [--docs-dir DIR]
   fod.install configure client (--allow-other | --no-allow-other) [--target DIR] [--dry-run | --apply]
@@ -34,6 +34,7 @@ install pg creates a new PostgreSQL 18.7 server (32 KiB) in /opt/fod-pg. It defa
 --apply creates the container. Add --start to start it. This command does not initialize an FOD schema.
 --repair-permissions retries a stopped, failed first start with empty PostgreSQL directories only.
 install client requires an existing FOD database. Client version 3.5.28 is the default. Version 3.5.27 is also available.
+Remote install client --apply requires --pg-container for local credentials and --pg-host for the remote server.
 uninstall --apply removes the stopped client container and its systemd units.
 --stop first sends SIGTERM to the client.
 uninstall pg --apply removes only a stopped container created by install pg. Data and network are preserved.

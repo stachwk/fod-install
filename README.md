@@ -12,7 +12,7 @@ cd ~/git/fod-install
 ./fod.install --help
 ```
 
-The default client version is FOD 3.5.28. Version 3.5.27 is also available. The installer is Docker-only. Client mode defaults to `readwrite`; use `--mode readonly` for a client that rejects filesystem writes. The former `--mode docker` value remains accepted as a `readwrite` alias. `--mode native` remains unsupported.
+The default client version is FOD 3.5.28. Version 3.5.27 is also available. The installer is Docker-only. Client mode defaults to `readwrite`; use `--mode readonly` for a client that rejects filesystem writes. For new clients, legacy `--mode docker` selects `readwrite`. `--mode native` remains unsupported.
 
 ## Install an FOD client
 
@@ -118,7 +118,7 @@ sudo ./fod.install configure client --no-allow-other --apply
 
 `install pg` creates a separate PostgreSQL 18.7 server built with 32 KiB database pages. Without `--mode` it remains a standalone server. `--mode master` prepares a streaming-replication primary; `--mode slave` creates a physical read-only replica in its own target. Defaults for standalone/master are `/opt/fod-pg`, container `fod-pg-primary-1`, and network `fod-pg-network`. The installer generates passwords and stores credentials in `.env` with owner-only permissions. Persistent data is stored under each target's `data/` directory.
 
-The installer requires a new data directory and an unused container name. It reuses an existing network only when it is an empty local bridge named `fod-pg-network`, or when it is an empty local bridge labeled for the selected installation target. Existing database volumes are never attached. The PostgreSQL server starts without an FOD schema. Initialize FOD separately before installing a client.
+The installer requires a new data directory and an unused container name. It reuses an existing network only when it is an empty local bridge named `fod-pg-network`, or when it is an empty local bridge labeled for the selected installation target. Existing database volumes are never attached. The PostgreSQL server starts without an FOD schema in standalone and master modes. Initialize FOD once on the writable server before installing a client. Slaves replicate the schema.
 
 ```bash
 sudo ./fod.install install pg
@@ -147,9 +147,9 @@ sudo ./fod.install install pg --mode slave --target /opt/fod-pg-slave-1 \
 
 The container name is resolved inside the shared Docker network. Repeat with a different target for every additional slave; the installer derives a unique container name and replication slot from each target. The slaves share the master's replication account. Replica slots are dropped when a stopped slave is uninstalled; uninstall needs the primary to be reachable.
 
-To let another host connect to a slave, publish its PostgreSQL port on the slave host's LAN address. For example, reserve port 15442 for a replica and use `--publish-port 15442 --bind-address 192.168.1.185`. Restrict access with the host firewall.
+To let another host connect to a slave, publish its PostgreSQL port on the slave host's LAN address. For example, reserve port 15442 for a replica and use `--publish-port 15442 --bind-address 192.0.2.20`. Restrict access with the host firewall.
 
-For a primary reachable by host and port, provide a protected environment file with `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `FOD_REPLICATION_USER`, and `FOD_REPLICATION_PASSWORD`. This example uses the FOD registry's reserved `FOD_PG_PRIMARY_1_PORT=15432`; choose a free port on other hosts:
+For a primary reachable by host and port, provide a protected environment file with `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `FOD_REPLICATION_USER`, and `FOD_REPLICATION_PASSWORD`. Use the port published by the primary:
 
 ```bash
 sudo chmod 0600 /root/fod-primary.env
@@ -161,41 +161,41 @@ sudo ./fod.install install pg --mode slave --target /opt/fod-pg-remote-slave \
 
 That host must already be configured for PostgreSQL 18 physical streaming replication with the supplied replication account and permissions. The slave must be able to reach it from its Docker network. This command does not change a remote primary. Replication is asynchronous; there is no automatic failover or promotion. A slave is not a second writable master.
 
-#### Example: lt7300 master and e6220 slave
+#### Example: host A master and host B slave
 
-The following LAN example uses `192.168.1.116` for lt7300 and
-`192.168.1.185` for e6220. Replace these addresses and the SSH user for your
+The following LAN example uses `192.0.2.10` for host A and
+`192.0.2.20` for host B. Replace these addresses and the SSH user for your
 network. The PostgreSQL ports are bound to those host addresses, not to every
 interface.
 
-On lt7300, create the master and publish its port for e6220:
+On host A, create the master and publish its port for host B:
 
 ```bash
 sudo ./fod.install install pg --mode master --target /opt/fod-pg \
-  --publish-port 15432 --bind-address 192.168.1.116 --apply --start
+  --publish-port 15432 --bind-address 192.0.2.10 --apply --start
 ```
 
-Send the selected credentials to e6220 over SSH. The remote file is created
+Send the selected credentials to host B over SSH. The remote file is created
 with mode 0600 and contains only the database and replication credentials:
 
 ```bash
 sudo grep -E '^(POSTGRES_DB|POSTGRES_USER|POSTGRES_PASSWORD|FOD_REPLICATION_USER|FOD_REPLICATION_PASSWORD)=' /opt/fod-pg/.env \
-  | ssh wojtek@192.168.1.185 'umask 077; cat > /home/wojtek/fod-primary.env'
+  | ssh operator@192.0.2.20 'umask 077; set -C; cat > /home/operator/fod-primary.env'
 ```
 
-On e6220, install a separately named slave and publish it for other PostgreSQL
+On host B, install a separately named slave and publish it for other PostgreSQL
 clients. The explicit container name can also be used as the local credential
 source for FOD clients on this host:
 
 ```bash
-sudo ./fod.install install pg --mode slave --target /opt/fod-pg-slave-e6220 \
-  --pg-container fod-pg-slave-e6220 --network fod-pg-e6220 \
-  --primary-host 192.168.1.116 --primary-port 15432 \
-  --replication-env-file /home/wojtek/fod-primary.env \
-  --publish-port 15442 --bind-address 192.168.1.185 --apply --start
+sudo ./fod.install install pg --mode slave --target /opt/fod-pg-slave-b \
+  --pg-container fod-pg-slave-b --network fod-pg-b \
+  --primary-host 192.0.2.10 --primary-port 15432 \
+  --replication-env-file /home/operator/fod-primary.env \
+  --publish-port 15442 --bind-address 192.0.2.20 --apply --start
 ```
 
-Initialize the FOD schema once on lt7300. The schema changes then stream to the
+Initialize the FOD schema once on host A. The schema changes then stream to the
 slave:
 
 ```bash
@@ -203,20 +203,20 @@ sudo ./fod.install init pg --target /opt/fod-pg \
   --pg-container fod-pg-primary-1 --network fod-pg-network
 ```
 
-FOD clients on e6220 connect over the LAN to the writable master. The local
+FOD clients on host B connect over the LAN to the writable master. The local
 slave container supplies matching credentials and the PostgreSQL client for
 the installer's remote schema check. Both the local container and the client
-network must reach lt7300:
+network must reach host A:
 
 ```bash
-sudo ./fod.install install client --target /opt/fod-client-rw-e6220 \
-  --mode readwrite --pg-container fod-pg-slave-e6220 \
-  --pg-host 192.168.1.116 --pg-port 15432 --network fod-pg-e6220 \
+sudo ./fod.install install client --target /opt/fod-client-rw-b \
+  --mode readwrite --pg-container fod-pg-slave-b \
+  --pg-host 192.0.2.10 --pg-port 15432 --network fod-pg-b \
   --apply --start
 
-sudo ./fod.install install client --target /opt/fod-client-ro-e6220 \
-  --mode readonly --pg-container fod-pg-slave-e6220 \
-  --pg-host 192.168.1.116 --pg-port 15432 --network fod-pg-e6220 \
+sudo ./fod.install install client --target /opt/fod-client-ro-b \
+  --mode readonly --pg-container fod-pg-slave-b \
+  --pg-host 192.0.2.10 --pg-port 15432 --network fod-pg-b \
   --apply --start
 ```
 
@@ -224,8 +224,8 @@ Use `sudo ./fod.install status --target ...` to get each client's mount path.
 Write a test file under the RW mount, read it under the RO mount, then try a
 write under the RO mount as root; the last operation should fail with
 `EROFS`. Both FOD clients use the master because FOD must update client and
-open-file leases even in FOD `readonly` mode. The e6220 PostgreSQL slave is
-available at `192.168.1.185:15442` for read-only SQL clients, but a FOD client
+open-file leases even in FOD `readonly` mode. The host B PostgreSQL slave is
+available at `192.0.2.20:15442` for read-only SQL clients, but a FOD client
 cannot mount directly from that physical standby.
 
 ### Initialize the FOD schema
