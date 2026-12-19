@@ -8,6 +8,8 @@ info() { printf 'INFO: %s\n' "$*"; }
 usage() {
   cat <<'HELP'
 Usage:
+  fod.install install prometheus --help
+      Installs FOD and PostgreSQL exporters plus a native Prometheus server.
   fod.install init pg [--target DIR] [--pg-container NAME] [--network NAME]
       [--pg-database NAME] [--pg-user USER] [--dry-run]
   fod.install install pg [--target DIR] [--pg-container NAME] [--network NAME]
@@ -47,6 +49,11 @@ fod.ini, or compose.yaml. --apply prepares the installation and systemd units.
 volumes are not stopped or modified.
 HELP
 }
+
+if [[ "${1:-}" == install && "${2:-}" == prometheus ]]; then
+  shift 2
+  exec python3 "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/installer/prometheus.py" "$@"
+fi
 
 CLIENT_MODE=readwrite
 MODE_EXPLICIT=0
