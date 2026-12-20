@@ -102,6 +102,9 @@ sed -i 's/^dbname =.*/dbname = foddbname/; s/^user =.*/user = foduser/' "$TMP/in
 cp "$TMP/in-place/.env" "$TMP/env.before"
 cp "$TMP/in-place/fod.ini" "$TMP/ini.before"
 output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --in-place --target "$TMP/in-place" --mount-dir "$TMP/mount-base" --pg-database foddbname --pg-user foduser)"
+grep -Fq "mode=preserved" <<<"$output"
+output="$(PATH="$BIN:$PATH" "$ROOT/fod.install" --mode docker --in-place --target "$TMP/in-place" --mount-dir "$TMP/mount-base" --pg-database foddbname --pg-user foduser)"
+grep -Fq "mode=preserved" <<<"$output"
 grep -Fq "$TMP/mount-base/fod-3-5-28/" <<<"$output"
 cmp "$TMP/env.before" "$TMP/in-place/.env"
 cmp "$TMP/ini.before" "$TMP/in-place/fod.ini"
@@ -279,6 +282,11 @@ grep -Fq 'STATUS: PREPARED' <<<"$output"
   grep -Fq "Orphaned units" "$TMP/out"
   if unit_state=active "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
   if existing_client="fod-client-old|fod|$TMP/missing" "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+  # Brak lub niejednoznaczna etykieta klienta FOD blokuje czyszczenie.
+  for unknown in 'fod-client-old|fod|' 'fod-client-old||' 'other|fod|relative' 'fod-client-old|fod|/opt/../opt/another'; do
+    if existing_client="$unknown" "${cleanup[@]}" --dry-run >"$TMP/out" 2>&1; then exit 1; fi
+    grep -Eq 'Unknown ownership|Ambiguous ownership' "$TMP/out"
+  done
   # Inne klienty nie blokuja czyszczenia obcych osieroconych jednostek.
   existing_client='fod-client-other|fod|/opt/another' "${cleanup[@]}" --dry-run >"$TMP/out"
   cp "$TMP/mountinfo" "$TMP/original"

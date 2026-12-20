@@ -135,7 +135,7 @@ done
 TARGET_FINAL="$TARGET"
 if [[ "$ACTION" == configure && -z "$ACCESS" ]]; then fail "Select --allow-other or --no-allow-other"; fi
 if (( IN_PLACE )) && [[ -n "$ACCESS" ]]; then fail "Use configure client to change existing access"; fi
-if (( IN_PLACE && MODE_EXPLICIT )); then fail "--mode is only supported for a new client target, not --in-place"; fi
+if (( IN_PLACE && MODE_EXPLICIT )) && [[ "$CLIENT_MODE" != docker ]]; then fail "--mode is only supported for a new client target, not --in-place"; fi
 (( ! DRY_RUN || ! APPLY )) || fail "--dry-run cannot be combined with --apply"
 case "$CLIENT_MODE" in
   readwrite|readonly) ;;
@@ -145,6 +145,8 @@ case "$CLIENT_MODE" in
 esac
 READ_ONLY=false
 [[ "$CLIENT_MODE" == readonly ]] && READ_ONLY=true
+# Istniejaca konfiguracja nie jest zmieniana przez --in-place.
+if (( IN_PLACE )); then CLIENT_MODE=preserved; fi
 [[ "$TARGET" == /* && "$MOUNT" == /* && "$TARGET" != / && "$MOUNT" != / && "$TARGET" != "$MOUNT" ]] || fail "Target and mount must be different absolute paths"
 [[ "$TARGET" != *" "* && "$TARGET" != *$'\n'* && "$TARGET" != *$'\r'* &&
    "$MOUNT" != *" "* && "$MOUNT" != *$'\n'* && "$MOUNT" != *$'\r'* ]] ||
@@ -458,7 +460,7 @@ read_installation() {
 }
 
 remove_orphaned_units() {
-  local clients layer state backup
+  local clients layer state backup candidate service directory canonical_directory
   # Brak plikow Compose wyklucza uzycie ExecStop. Nie zatrzymuj klienta w tym trybie.
   [[ ! -e "$TARGET" && ! -L "$TARGET" && -d "${TARGET%/*}" ]] || fail "Expected an absent installation directory: $TARGET"
   [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod" ]] ||
@@ -475,6 +477,14 @@ remove_orphaned_units() {
   while IFS='|' read -r candidate service directory; do
     [[ "$directory" != "$TARGET" ]] ||
       fail "Container $candidate still belongs to $TARGET. Refusing units-only cleanup"
+    # Nie ignoruj klientow FOD bez jednoznacznej etykiety katalogu.
+    if [[ "$candidate" == fod-client || "$candidate" == fod-client-* || "$service" == fod ]]; then
+      [[ "$directory" == /* && "$directory" != / ]] ||
+        fail "Unknown ownership of FOD container $candidate. Refusing units-only cleanup"
+      canonical_directory="$(realpath -m -- "$directory")" || fail "Cannot resolve container directory"
+      [[ "$directory" == "$canonical_directory" && "$canonical_directory" != "$TARGET" ]] ||
+        fail "Ambiguous ownership of FOD container $candidate. Refusing units-only cleanup"
+    fi
   done <<<"$clients"
   # Bez pliku override identyfikator sesji jest nieznany. Dopuszczamy tylko brak montowania albo pojedynczy bind.
   fs='__unknown_fod_session__'
