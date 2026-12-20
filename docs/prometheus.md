@@ -193,3 +193,23 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/test_prometheus_compatibility.py /path/t
 
 A compatible exporter release needs explicit support and tests for the actual newer
 monitor/session schemas before monitoring FOD 3.5.28 can be considered functional.
+
+### Follow-up with running clients, 2026-12-20
+
+After the hosts became available, the three existing client services were restarted
+at the user's request. FUSE mounts were confirmed for two RW clients on separate
+hosts and one RO client. Both the native 3.5.22 monitor and the monitor in the
+3.5.28 image returned three active 3.5.28 sessions with session schema 2 and
+sample ages of 0–4 seconds.
+
+The unmodified exporter reported `fod_collector_up=1` with the native monitor,
+but `fod_telemetry_up=0` for all three fresh sessions. With the 3.5.28 monitor,
+it reported `fod_collector_up=0` and all session indicators remained zero.
+This confirms the version incompatibility using real active RW/RO sessions.
+The PG18 collector continued to report healthy collection and 32768-byte pages.
+
+An offline diagnostic copy with sample ages set to zero remained rejected.
+Adding monitor/session version labels of 3.5.22 made all three sessions accepted. This identifies the version gates as
+the immediate blocker for these samples. No changed version labels were published
+as live metrics. Full workload counter semantics, restricted grants and broader
+newer-version compatibility still need their own validation.
