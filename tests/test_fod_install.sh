@@ -301,6 +301,11 @@ grep -Fq 'STATUS: PREPARED' <<<"$output"
   grep -Fq 'Cannot establish ownership' "$TMP/out"
   if existing_client='some-container|fod|' "${cleanup[@]}" >"$TMP/out" 2>&1; then exit 1; fi
   grep -Fq 'Cannot establish ownership' "$TMP/out"
+  # Odrzuc brak etykiety, sciezki wzgledne i niekanoniczne.
+  for unknown in 'fod-client-old||' 'other|fod|relative' 'fod-client-old|fod|/opt/../opt/another' 'fod-client-old|fod|/'; do
+    if existing_client="$unknown" "${cleanup[@]}" --dry-run >"$TMP/out" 2>&1; then exit 1; fi
+    grep -Fq 'Cannot establish ownership' "$TMP/out"
+  done
   # Inne klienty nie blokuja czyszczenia obcych osieroconych jednostek.
   existing_client='fod-client-other|fod|/opt/another' "${cleanup[@]}" --dry-run >"$TMP/out"
   cp "$TMP/mountinfo" "$TMP/original"

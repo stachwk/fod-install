@@ -768,7 +768,7 @@ read_installation() {
 }
 
 remove_orphaned_units() {
-  local clients layer state backup candidate service directory
+  local clients layer state backup candidate service directory canonical_directory
   # Brak plikow Compose wyklucza uzycie ExecStop. Nie zatrzymuj klienta w tym trybie.
   [[ ! -e "$TARGET" && ! -L "$TARGET" && -d "${TARGET%/*}" ]] || fail "Expected an absent installation directory: $TARGET"
   [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod" ]] ||
@@ -790,7 +790,12 @@ remove_orphaned_units() {
     # name identifies it. Unknown ownership fails closed; explicit other paths
     # remain eligible for independent cleanup.
     if [[ "$service" == fod || "$candidate" == fod-client || "$candidate" == fod-client-* ]]; then
-      [[ "$directory" == /* && "$directory" != *'|'* ]] ||
+      [[ "$directory" == /* && "$directory" != / && "$directory" != *'|'* ]] ||
+        fail "Cannot establish ownership of FOD container $candidate. Refusing units-only cleanup"
+      # Odrzuc niejednoznaczne sciezki oraz aliasy katalogu.
+      canonical_directory="$(realpath -m -- "$directory")" ||
+        fail "Cannot establish ownership of FOD container $candidate"
+      [[ "$directory" == "$canonical_directory" && "$canonical_directory" != "$TARGET" ]] ||
         fail "Cannot establish ownership of FOD container $candidate. Refusing units-only cleanup"
     fi
   done <<<"$clients"

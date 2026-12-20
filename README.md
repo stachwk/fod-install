@@ -66,6 +66,11 @@ cannot mount directly from a physical PostgreSQL standby. Verify a readonly
 deployment by checking that a normal file creation attempt on the mounted FOD
 path fails.
 
+`--in-place` preserves the existing client mode and reports `mode=readwrite`
+or `mode=readonly` when explicitly configured, otherwise `mode=preserved`.
+Explicit `readwrite` and `readonly` modes require a new target. The legacy
+`--mode docker` argument remains accepted, including with `--in-place`.
+
 ## Multiple client instances on one host
 
 New installations use two systemd units uniquely and deterministically named
