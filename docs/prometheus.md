@@ -155,3 +155,41 @@ scraping, fresh synthetic FOD telemetry, a counter delta and PostgreSQL block ge
 It removes its own units and temporary data afterwards. Synthetic inputs do not qualify
 production grants, TLS, or telemetry from a live FOD mount. The supplied source checkout
 is used only for the test fixtures. No FOD client or PostgreSQL service is stopped.
+
+## Compatibility results, 2026-12-20
+
+The pinned exporter was checked against real monitor responses from the existing
+PostgreSQL 18.7 server with 32768-byte pages, using read-only connection options.
+The database login used for these checks was the existing administrative login.
+This establishes protocol compatibility only and does not qualify restricted grants.
+No FOD or PostgreSQL service was restarted or reconfigured.
+
+| Check | Result |
+|---|---|
+| Installed native monitor 3.5.22, real database | JSON schema 1, primary-read-only, exporter collector up = 1 |
+| Monitor from client image 3.5.28, real database | JSON schema 1, primary-read-only, exporter collector up = 0 |
+| PG18 supplemental collector, real database | collector up = 1, block size = 32768 |
+| Synthetic monitor/client 3.5.22 | collector and session telemetry up = 1 |
+| Synthetic monitor 3.5.27, 3.5.28 or 3.5.38 | Rejected by exporter version gate |
+| Synthetic monitor 3.5.22 with clients 3.5.27, 3.5.28 or 3.5.38 | Collector accepted, session telemetry rejected |
+| Synthetic PG18, 8 KiB and 32 KiB pages | Both geometries accepted |
+
+Both real monitors returned no active sessions during this check. Local FOD client
+containers were stopped and the second host was unreachable. Fresh RW/RO telemetry,
+actual workload counter deltas and current restricted-login grants remain unverified.
+There was no runnable monitor 3.5.38 in this test, so its result above is synthetic.
+Changing only the version field in an offline copy of the real 3.5.28 response caused
+collector acceptance. That diagnostic was never published as live metrics and does not
+establish full newer-version compatibility. The exporter separately rejects newer
+session versions, so using an older monitor alone does not solve the incompatibility.
+
+The exporter suite passed 34 tests. The compatibility suite passed four tests with
+version and geometry subcases. Passing here includes confirming expected rejection
+of unsupported versions. Run the compatibility suite with a trusted source checkout:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/test_prometheus_compatibility.py /path/to/fod-prometheus
+```
+
+A compatible exporter release needs explicit support and tests for the actual newer
+monitor/session schemas before monitoring FOD 3.5.28 can be considered functional.
