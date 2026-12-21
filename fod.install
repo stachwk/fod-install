@@ -888,8 +888,6 @@ verify_client_identity() {
   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | grep -Fx "FOD_FUSE_FSNAME=$fs" >/dev/null || fail "FUSE session mismatch"
 }
 
-# Potwierdz stan konkretnego kontenera i brak aktywnego montowania FUSE.
-# Kod wyjscia polecenia stop nie jest wystarczajacym dowodem.
 # Potwierdz zatrzymanie supervisora i zwolnienie zasobow klienta.
 # Sam kod wyjscia systemctl stop nie jest wystarczajacy.
 verify_client_unit_stopped() {
