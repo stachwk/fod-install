@@ -767,6 +767,22 @@ read_installation() {
   grep -Fxq "        source: $path" "$override" || fail "FOD bind mount does not match"
 }
 
+# W okresie migracji rozpoznaj stara jednostke, ale nowe instalacje tworza tylko nadzorowana.
+validate_client_start() {
+  local compose=" /usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod"
+  compose="${compose# }"
+  if [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=$compose" ]]; then
+    return 0
+  fi
+  [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=$TARGET/client-wait.sh $name $TARGET $project $path $fs" ]] &&
+    grep -Fxq "ExecStartPre=$compose" "$unit" &&
+    grep -Fxq "Type=exec" "$unit" &&
+    grep -Fxq "Restart=no" "$unit" &&
+    [[ -f "$TARGET/client-wait.sh" && ! -L "$TARGET/client-wait.sh" ]] &&
+    cmp -s "$SCRIPT_DIR/installer/client-wait.sh" "$TARGET/client-wait.sh" ||
+    fail "Unknown supervised client start command"
+}
+
 remove_orphaned_units() {
   local clients layer state backup candidate service directory canonical_directory
   # Brak plikow Compose wyklucza uzycie ExecStop. Nie zatrzymuj klienta w tym trybie.
@@ -873,7 +889,7 @@ configure_client() {
   fi
   [[ -f "$lock" && ! -L "$lock" ]] && grep -Fxq "        source: $lock" "$override" || fail "Unknown client lock"
   [[ -f "$ini" && ! -L "$ini" && -f "$TARGET/compose.yaml" && -f "$TARGET/.env" ]] || fail "Missing client configuration"
-  [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod" ]] || fail "Unknown client start command"
+  validate_client_start
   active="$(systemctl show --value -p ActiveState "$client_unit")" || fail "Cannot read service state"
   layer="$(mount_state)" || fail "Cannot inspect mount"
   current="$(docker ps -a --filter "name=^/${name}$" --format '{{.Names}}')" || fail "Docker unavailable"
@@ -1238,6 +1254,9 @@ start_client() {
     sleep 2
   done
   (( healthy )) || { systemctl stop "$client_unit" >/dev/null 2>&1 || true; fail "FOD did not reach health=healthy within 120 seconds"; }
+  name="$CONTAINER_NAME"; project="$PROJECT"; path="$MOUNT"; fs="$FSNAME"
+  verify_client_identity
+  [[ "$(mount_state)" == fuse && "$(systemctl show --value -p ActiveState "$client_unit")" == active ]] || fail "Client supervisor or FUSE mount is not active"
   info "START: PASS (container=$CONTAINER_NAME health=healthy mount=$MOUNT)"
 }
 
@@ -1262,7 +1281,7 @@ if (( IN_PLACE )) && [[ -e "$OVERRIDE" ]]; then
   for expected in "    image: $IMAGE_REF" "    name: $NETWORK" "        source: $LOCK_BIND"; do
     grep -Fxq "$expected" "$override" || fail "Client configuration mismatch"
   done
-  grep -Fxq "ExecStart=/usr/bin/docker compose --env-file $ENV_FILE -p $PROJECT -f $BASE_COMPOSE -f $OVERRIDE up -d --no-deps fod" "$unit" || fail "Unexpected start unit"
+  validate_client_start
   layer="$(mount_state)" || fail "Cannot read mountinfo"
   if [[ "$layer" == fuse ]]; then
     [[ "$(docker inspect -f '{{.State.Running}}|{{.Config.Image}}' "$name")" == "true|$IMAGE_REF" ]] || fail "Nomatching container"
@@ -1403,6 +1422,7 @@ ExecStart=/usr/bin/mount --make-rshared ${MOUNT}
 [Install]
 WantedBy=multi-user.target
 EOF_MOUNT_UNIT
+install -o root -g root -m 0755 "$SCRIPT_DIR/installer/client-wait.sh" "$TARGET/client-wait.sh" || fail "Cannot install client supervisor"
 cat > "$unit" <<EOF_FOD_UNIT
 [Unit]
 Description=FOD Docker client ${VERSION}
@@ -1410,11 +1430,12 @@ Requires=docker.service ${mount_unit}
 After=docker.service ${mount_unit}
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+Type=exec
+Restart=no
 WorkingDirectory=${TARGET}
 ExecStartPre=/bin/sh -c 'for i in \$(seq 1 60); do /usr/bin/docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" ${PG_CONTAINER} 2>/dev/null | /usr/bin/grep -Eq "^(healthy|running)$" && exit 0; /bin/sleep 2; done; exit 1'
-ExecStart=/usr/bin/docker compose ${COMPOSE_ARGS} up -d --no-deps fod
+ExecStartPre=/usr/bin/docker compose ${COMPOSE_ARGS} up -d --no-deps fod
+ExecStart=${TARGET}/client-wait.sh ${CONTAINER_NAME} ${TARGET} ${PROJECT} ${MOUNT} ${FSNAME}
 ExecStop=/usr/bin/docker compose ${COMPOSE_ARGS} stop -t 30 fod
 TimeoutStartSec=150
 TimeoutStopSec=45
