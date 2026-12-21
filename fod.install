@@ -964,18 +964,25 @@ if [[ "$ACTION" == status ]]; then
   for service in "$client_unit" "$mount_unit"; do
     state="$(systemctl show --value -p ActiveState "$service")" || fail "Cannot read state for $service"
     info "$service=$state"
+    if [[ "$service" == "$client_unit" ]]; then client_state="$state"; fi
   done
   layer="$(mount_state)" || fail "Cannot read mountinfo"
   info "mount_state=$layer"
   containers="$(docker ps -a --filter "name=^/${name}$" --format '{{.Names}}')" || fail "Docker is unavailable"
   if [[ -z "$containers" ]]; then
     [[ "$layer" == bind ]] || fail "Container is missing, mount_state=$layer"
+    [[ "$client_state" != active && "$client_state" != activating ]] || fail "Client service is active but container is missing"
     info "STATUS: PREPARED (container has not been created)"
     exit 0
   fi
   details="$(docker inspect --type container -f '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} image={{.Config.Image}}' "$name")" || fail "Cannot read container state"
   info "container_state=$details"
   [[ "$layer" != ambiguous ]] || fail "Mount state is ambiguous"
+  # Aktywna jednostka oneshot nie dowodzi, ze klient nadal dziala.
+  if [[ "$client_state" == active ]]; then
+    [[ "$details" == running\ health=* && "$layer" == fuse ]] ||
+      fail "Client service is active but FOD is not mounted and running"
+  fi
   exit 0
 fi
 

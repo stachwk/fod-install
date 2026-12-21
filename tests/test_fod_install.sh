@@ -226,6 +226,7 @@ case "$*" in
   *Config.Env*)
     echo FOD_FUSE_FSNAME=fod:demo:0123456789abcdef
     sed -n 's/^      FOD_ALLOW_OTHER: "\(.*\)"$/FOD_ALLOW_OTHER=\1/p' "$fixture/compose.override.yaml" ;;
+  *'health='*) echo "${mock_state:-exited} health=none image=test" ;;
   *State.Health*) echo 'running|healthy' ;;
   *session.lock*) echo "$fixture/fod-mount-session.lock" ;;
   *State.Status*) if [[ -f "$fixture/stopped" ]]; then echo exited; else echo "$mock_state"; fi ;;
@@ -242,6 +243,14 @@ sed "s|/proc/self/mountinfo|$TMP/mountinfo|g" "$ROOT/fod.install" > "$TMP/status
 echo "1 0 8:1 $TMP/demo $TMP/demo rw shared:1 - ext4 /dev/test rw" > "$TMP/mountinfo"
 output="$(PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture")"
 grep -Fq 'STATUS: PREPARED' <<<"$output"
+# Aktywna jednostka bez klienta lub FUSE nie oznacza gotowosci.
+if unit_state=active PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture" >"$TMP/out" 2>&1; then exit 1; fi
+grep -Fq 'active but container is missing' "$TMP/out"
+for state in exited running; do
+  if unit_state=active existing_client=fod-client-0123456789abcdef mock_state="$state" PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture" >"$TMP/out" 2>&1; then exit 1; fi
+  grep -Fq 'active but FOD is not mounted and running' "$TMP/out"
+done
+[[ ! -s "$LOG" ]]
 # Ta sama instalacja moze byc odczytana po nowych nazwach, obok starych.
 (
   export FOD_INSTALL_SYSTEMD_DIR="$TMP/instance-units"
