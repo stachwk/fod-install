@@ -25,3 +25,30 @@ recovery_stable_step() {
   (( stable <= 300000 )) || stable=300000
   printf '%s\n' "$stable"
 }
+
+# Zwroc stan i identyfikator uruchomienia; nie uznawaj bledu Docker za exit.
+# mount_state musi sprawdzac oczekiwany punkt montowania i zrodlo FUSE.
+recovery_health_sample() (
+  [[ $# == 1 && "$1" =~ ^[a-f0-9]{64}$ ]] || return 2
+  local expected="$1" raw actual state health started extra layer
+  raw="$(recovery_bounded_command 5 2 /usr/bin/docker inspect --type container -f '{{.Id}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.StartedAt}}' "$expected")" || return 1
+  [[ "$raw" != *$'\n'* ]] || return 1
+  IFS='|' read -r actual state health started extra <<<"$raw"
+  [[ "$actual" == "$expected" && -z "$extra" && "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$ ]] || return 1
+  case "$state" in
+    exited) printf 'exited|%s\n' "$started" ;;
+    running)
+      case "$health" in
+        healthy)
+          layer="$(mount_state)" || return 1
+          case "$layer" in
+            fuse) printf 'healthy|%s\n' "$started" ;;
+            bind) printf 'unhealthy|%s\n' "$started" ;;
+            *) return 1 ;;
+          esac ;;
+        starting|unhealthy|none) printf 'unhealthy|%s\n' "$started" ;;
+        *) return 1 ;;
+      esac ;;
+    *) return 1 ;;
+  esac
+)
