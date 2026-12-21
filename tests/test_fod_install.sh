@@ -243,7 +243,8 @@ chmod +x "$BIN/systemctl" "$BIN/docker"
 : > "$LOG"
 # Kopia instalatora wymaga tego samego modulu zabezpieczen.
 mkdir -p "$TMP/installer"
-cp "$ROOT/installer/recovery-guards.sh" "$TMP/installer/recovery-guards.sh"
+# Podstaw testowe mountinfo rowniez w wydzielonym module.
+sed "s|/proc/self/mountinfo|$TMP/mountinfo|g" "$ROOT/installer/recovery-guards.sh" > "$TMP/installer/recovery-guards.sh"
 sed "s|/proc/self/mountinfo|$TMP/mountinfo|g" "$ROOT/fod.install" > "$TMP/status.sh"
 echo "1 0 8:1 $TMP/demo $TMP/demo rw shared:1 - ext4 /dev/test rw" > "$TMP/mountinfo"
 output="$(PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture")"
