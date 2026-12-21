@@ -23,4 +23,17 @@ check "" 2 -1 0
 check "" 2 0 -1
 check "" 2 0 08
 check "" 2 x 0
+# Sprawdz pomiar i granice czasu bez rzeczywistego opoznienia.
+[[ "$(recovery_elapsed_seconds 100 399)" == 299 ]] || exit 1
+[[ "$(recovery_elapsed_seconds 100 400)" == 300 ]] || exit 1
+if recovery_elapsed_seconds 100 99; then exit 1; fi
+if recovery_elapsed_seconds 08 100; then exit 1; fi
+start="$(recovery_monotonic_seconds)" || exit 1
+end="$(recovery_monotonic_seconds)" || exit 1
+recovery_elapsed_seconds "$start" "$end" >/dev/null || exit 1
+sleep() { [[ "$*" == 5 ]] || return 2; return "${MOCK_SLEEP_RC:-0}"; }
+recovery_delay || exit 1
+rc=0
+MOCK_SLEEP_RC=130 recovery_delay || rc=$?
+[[ "$rc" == 130 ]] || exit 1
 echo "OK recovery policy"
