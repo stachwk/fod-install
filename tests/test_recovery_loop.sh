@@ -67,3 +67,44 @@ rc=0
 recovery_supervise "$ID" || rc=$?
 [[ "$rc" == 1 && "$(cat "$TMP/budget")" == $'0\n0' ]] || exit 1
 echo "OK recovery loop"
+
+# Przerwij stabilnosc tuz przed odnowieniem budzetu.
+recovery_health_sample() {
+  local n
+  n="$(cat "$TMP/sample")" || return 1
+  echo "$((n+1))" >"$TMP/sample"
+  if (( n == 0 )); then echo 'exited|2026-12-21T12:00:00Z'
+  elif (( n == 64 )); then echo 'exited|2026-12-21T12:00:01Z'
+  elif (( n > 64 )); then return 1
+  elif [[ "$MODE" == foreign && "$n" == 3 ]]; then echo 'healthy|2026-12-21T12:00:02Z'
+  elif [[ "$MODE" == unhealthy && "$n" == 60 ]]; then echo 'unhealthy|2026-12-21T12:00:01Z'
+  else echo 'healthy|2026-12-21T12:00:01Z'; fi
+}
+recovery_clock_sample() {
+  local n offset=0
+  n="$(cat "$TMP/sample")" || return 1
+  if [[ "$MODE" == suspend ]] && (( n >= 61 )); then offset=3600000; fi
+  printf '%s %s\n' "$((n*5000))" "$((n*5000+offset))"
+}
+for MODE in suspend unhealthy foreign; do
+  echo 0 >"$TMP/sample"
+  : >"$TMP/budget"
+  : >"$TMP/starts"
+  rc=0
+  recovery_supervise "$ID" || rc=$?
+  [[ "$rc" == 1 ]] || exit 1
+  if [[ "$MODE" == foreign ]]; then
+    [[ "$(cat "$TMP/budget")" == 0 && "$(wc -l <"$TMP/starts")" == 1 ]] || exit 1
+  else
+    [[ "$(cat "$TMP/budget")" == $'0\n1' && "$(wc -l <"$TMP/starts")" == 2 ]] || exit 1
+  fi
+done
+# Blad startu nie moze prowadzic do kolejnej proby.
+recovery_start() { echo start >>"$TMP/starts"; return 1; }
+echo 0 >"$TMP/sample"
+: >"$TMP/starts"
+: >"$TMP/budget"
+rc=0
+recovery_supervise "$ID" || rc=$?
+[[ "$rc" == 1 && "$(wc -l <"$TMP/starts")" == 1 && "$(cat "$TMP/budget")" == 0 ]] || exit 1
+echo "OK recovery loop fault cases"
