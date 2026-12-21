@@ -921,6 +921,17 @@ verify_client_recovery_ready() (
   info "RECOVERY PREFLIGHT: PASS (container=$id mount=$path)"
 )
 
+# Potwierdz zatrzymanie supervisora i zwolnienie zasobow klienta.
+# Sam kod wyjscia systemctl stop nie jest wystarczajacy.
+verify_client_unit_stopped() {
+  local active
+  active="$(systemctl show --value -p ActiveState "$client_unit")" ||
+    fail "Cannot inspect client unit state"
+  [[ "$active" == inactive || "$active" == failed ]] ||
+    fail "Client unit is not stopped: $active"
+  verify_client_stopped
+}
+
 # Dotychczasowa procedura stop wymaga wylaczonych automatycznych restartow.
 stop_legacy_client() {
   local policy restart

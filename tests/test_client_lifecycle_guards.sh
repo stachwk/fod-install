@@ -7,7 +7,7 @@ TMP="$(mktemp -d)" || exit 1
 trap 'rm -rf -- "$TMP"' EXIT
 fail() { echo "ERROR: $*" >&2; exit 2; }
 # Wyodrebnij funkcje, nie uruchamiaj calego instalatora.
-for fn in verify_client_stopped prepare_supervisor_directories; do
+for fn in verify_client_stopped verify_client_unit_stopped prepare_supervisor_directories; do
   awk -v fn="$fn" '$0 == fn "() {" {p=1} p {print} p && /^}$/ {exit}' "$ROOT/fod.install" > "$TMP/$fn.sh"
   grep -Fxq "$fn() {" "$TMP/$fn.sh" || exit 1
   source "$TMP/$fn.sh"
@@ -92,4 +92,18 @@ touch "$TMP/other-lock" || exit 1
 ln -s "$TMP/other-lock" "$lock" || exit 1
 check 2 verify_client_recovery_ready "$lock"
 echo "OK client recovery preflight"
+# Stan jednostki musi byc jednoznaczny, niezaleznie od stanu kontenera.
+client_unit=test.service
+systemctl() {
+  [[ "${MOCK_UNIT:-inactive}" != error ]] || return 1
+  printf '%s\n' "${MOCK_UNIT:-inactive}"
+}
+check 0 verify_client_unit_stopped
+MOCK_UNIT=failed check 0 verify_client_unit_stopped
+for state in active activating deactivating reloading error; do
+  MOCK_UNIT="$state" check 2 verify_client_unit_stopped
+done
+MOCK_STATE=running check 2 verify_client_unit_stopped
+MOCK_LAYER=fuse check 2 verify_client_unit_stopped
+echo "OK client unit shutdown guard"
 echo "OK client lifecycle guards"
