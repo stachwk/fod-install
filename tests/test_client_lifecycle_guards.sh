@@ -49,4 +49,47 @@ rmdir "$TEST_DIR" || exit 1
 ln -s "$TMP" "$TEST_DIR" || exit 1
 check 2 prepare_supervisor_directories no
 check 2 prepare_supervisor_directories yes
+# Testuj preflight na rzeczywistym pliku blokady i pustym katalogu.
+awk '/^verify_client_recovery_ready\(\) \($/{p=1} p{print} p && /^\)$/{exit}' "$ROOT/fod.install" > "$TMP/recovery.sh"
+grep -Fxq 'verify_client_recovery_ready() (' "$TMP/recovery.sh" || exit 1
+source "$TMP/recovery.sh"
+TARGET="$TMP/target"
+path="$TMP/mount"
+mkdir "$TARGET" "$path" || exit 1
+lock="$TARGET/fod-mount-session.lock"
+touch "$lock" || exit 1
+verify_client_identity() { [[ "${MOCK_IDENTITY:-ok}" == ok ]] || fail "Foreign container"; id=test; }
+docker() {
+  case "$*" in
+    *State.Status*) printf '%s\n' "${MOCK_STATE:-exited}" ;;
+    *RestartPolicy.Name*) printf '%s\n' "${MOCK_POLICY:-no}" ;;
+    *mount-session.lock*) printf '%s\n' "${MOCK_LOCK:-$lock}" ;;
+    *) return 1 ;;
+  esac
+}
+mount_state() { printf '%s\n' "${MOCK_LAYER:-bind}"; }
+info() { echo "INFO: $*"; }
+check 0 verify_client_recovery_ready "$lock"
+MOCK_IDENTITY=foreign check 2 verify_client_recovery_ready "$lock"
+MOCK_STATE=running check 2 verify_client_recovery_ready "$lock"
+MOCK_LAYER=fuse check 2 verify_client_recovery_ready "$lock"
+MOCK_POLICY=always check 2 verify_client_recovery_ready "$lock"
+MOCK_LOCK="$TMP/foreign.lock" check 2 verify_client_recovery_ready "$lock"
+check 2 verify_client_recovery_ready "$TMP/foreign.lock"
+# Zajeta blokada musi zatrzymac odzyskiwanie.
+(
+  exec 7<"$lock" || exit 1
+  flock -n 7 || exit 1
+  check 2 verify_client_recovery_ready "$lock"
+) || exit 1
+check 0 verify_client_recovery_ready "$lock"
+touch "$path/local-data" || exit 1
+check 2 verify_client_recovery_ready "$lock"
+[[ -f "$path/local-data" ]] || exit 1
+rm "$path/local-data" "$lock" || exit 1
+check 2 verify_client_recovery_ready "$lock"
+touch "$TMP/other-lock" || exit 1
+ln -s "$TMP/other-lock" "$lock" || exit 1
+check 2 verify_client_recovery_ready "$lock"
+echo "OK client recovery preflight"
 echo "OK client lifecycle guards"
