@@ -866,6 +866,16 @@ verify_client_identity() {
   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | grep -Fx "FOD_FUSE_FSNAME=$fs" >/dev/null || fail "FUSE session mismatch"
 }
 
+# Potwierdz stan konkretnego kontenera i brak aktywnego montowania FUSE.
+# Kod wyjscia polecenia stop nie jest wystarczajacym dowodem.
+verify_client_stopped() {
+  local stopped_state layer
+  stopped_state="$(docker inspect -f '{{.State.Status}}' "$id")" || fail "Cannot verify stopped container"
+  [[ "$stopped_state" == exited ]] || fail "Client shutdown not confirmed: $stopped_state"
+  layer="$(mount_state)" || fail "Cannot verify mount after shutdown"
+  [[ "$layer" == bind ]] || fail "Client mount is not released: $layer"
+}
+
 # Dotychczasowa procedura stop wymaga wylaczonych automatycznych restartow.
 stop_legacy_client() {
   local policy restart
@@ -873,6 +883,7 @@ stop_legacy_client() {
   restart="$(systemctl show --value -p Restart "$client_unit")" || fail "Cannot inspect systemd restart policy"
   [[ "$policy" == no && "$restart" == no ]] || fail "Automatic restart enabled; refusing legacy shutdown"
   timeout 40 docker stop --signal SIGTERM --timeout -1 "$id" >/dev/null || fail "Client shutdown not confirmed"
+  verify_client_stopped
 }
 
 # Zmieniamy tylko ustawienia klienta. Zachowujemy projekt, obraz, blokade i sesje FUSE.
