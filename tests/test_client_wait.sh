@@ -7,14 +7,14 @@ cat > "$TMP/docker" <<'MOCK'
 #!/bin/bash
 case "$*" in
   *'.Id'*) printf '%064d\n' 1 ;;
-  *working_dir*) echo "${identity:-/opt/demo|demo|fod|/mnt/demo}" ;;
-  *Config.Env*) echo "FOD_FUSE_FSNAME=${fs:-fod:demo:0123456789abcdef}" ;;
-  *RestartPolicy.Name*) echo "${policy:-no}" ;;
+  *working_dir*) echo "${MOCK_IDENTITY:-/opt/demo|demo|fod|/mnt/demo}" ;;
+  *Config.Env*) echo "FOD_FUSE_FSNAME=${MOCK_FS:-fod:demo:0123456789abcdef}" ;;
+  *RestartPolicy.Name*) echo "${MOCK_POLICY:-no}" ;;
   wait\ *)
     [[ "$2" == "$(printf '%064d' 1)" ]] || exit 99
     touch "$WAIT_LOG"
-    echo "${status:-0}"
-    exit "${cli_rc:-0}" ;;
+    echo "${MOCK_STATUS:-0}"
+    exit "${MOCK_CLI_RC:-0}" ;;
   *) exit 99 ;;
 esac
 MOCK
@@ -25,19 +25,19 @@ run() {
   shift
   rm -f "$WAIT_LOG"
   env "$@" bash "$ROOT/installer/client-wait.sh" fod-client-demo /opt/demo demo /mnt/demo fod:demo:0123456789abcdef || rc=$?
-  [[ "$rc" == "$expected" ]] || exit 1
+  [[ "$rc" == "$expected" ]] || { echo "FAIL: $* expected=$expected actual=$rc" >&2; exit 1; }
 }
 run 0
 [[ -f "$WAIT_LOG" ]] || exit 1
-run 17 status=17
+run 17 MOCK_STATUS=17
 [[ -f "$WAIT_LOG" ]] || exit 1
-run 1 status=invalid
-run 1 status=256
-run 1 cli_rc=1
-run 1 identity=foreign
+run 1 MOCK_STATUS=invalid
+run 1 MOCK_STATUS=256
+run 1 MOCK_CLI_RC=1
+run 1 MOCK_IDENTITY=foreign
 [[ ! -e "$WAIT_LOG" ]] || exit 1
-run 1 fs=foreign
+run 1 MOCK_FS=foreign
 [[ ! -e "$WAIT_LOG" ]] || exit 1
-run 1 policy=always
+run 1 MOCK_POLICY=always
 [[ ! -e "$WAIT_LOG" ]] || exit 1
 echo "OK client-wait"
