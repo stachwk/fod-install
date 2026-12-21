@@ -58,7 +58,8 @@ path="$TMP/mount"
 mkdir "$TARGET" "$path" || exit 1
 lock="$TARGET/fod-mount-session.lock"
 touch "$lock" || exit 1
-verify_client_identity() { [[ "${MOCK_IDENTITY:-ok}" == ok ]] || fail "Foreign container"; id=test; }
+RECOVERY_ID="$(printf '%064d' 1)"
+verify_client_identity() { [[ "${MOCK_IDENTITY:-ok}" == ok ]] || fail "Foreign container"; id="${MOCK_ID:-$RECOVERY_ID}"; }
 docker() {
   case "$*" in
     *State.Status*) printf '%s\n' "${MOCK_STATE:-exited}" ;;
@@ -69,28 +70,30 @@ docker() {
 }
 mount_state() { printf '%s\n' "${MOCK_LAYER:-bind}"; }
 info() { echo "INFO: $*"; }
-check 0 verify_client_recovery_ready "$lock"
-MOCK_IDENTITY=foreign check 2 verify_client_recovery_ready "$lock"
-MOCK_STATE=running check 2 verify_client_recovery_ready "$lock"
-MOCK_LAYER=fuse check 2 verify_client_recovery_ready "$lock"
-MOCK_POLICY=always check 2 verify_client_recovery_ready "$lock"
-MOCK_LOCK="$TMP/foreign.lock" check 2 verify_client_recovery_ready "$lock"
-check 2 verify_client_recovery_ready "$TMP/foreign.lock"
+check 0 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
+MOCK_IDENTITY=foreign check 2 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
+MOCK_ID="$(printf '%064d' 2)" check 2 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
+check 2 verify_client_recovery_ready "$lock" invalid
+MOCK_STATE=running check 2 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
+MOCK_LAYER=fuse check 2 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
+MOCK_POLICY=always check 2 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
+MOCK_LOCK="$TMP/foreign.lock" check 2 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
+check 2 verify_client_recovery_ready "$TMP/foreign.lock" "$RECOVERY_ID"
 # Zajeta blokada musi zatrzymac odzyskiwanie.
 (
   exec 7<"$lock" || exit 1
   flock -n 7 || exit 1
-  check 2 verify_client_recovery_ready "$lock"
+  check 2 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
 ) || exit 1
-check 0 verify_client_recovery_ready "$lock"
+check 0 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
 touch "$path/local-data" || exit 1
-check 2 verify_client_recovery_ready "$lock"
+check 2 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
 [[ -f "$path/local-data" ]] || exit 1
 rm "$path/local-data" "$lock" || exit 1
-check 2 verify_client_recovery_ready "$lock"
+check 2 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
 touch "$TMP/other-lock" || exit 1
 ln -s "$TMP/other-lock" "$lock" || exit 1
-check 2 verify_client_recovery_ready "$lock"
+check 2 verify_client_recovery_ready "$lock" "$RECOVERY_ID"
 echo "OK client recovery preflight"
 # Stan jednostki musi byc jednoznaczny, niezaleznie od stanu kontenera.
 client_unit=test.service

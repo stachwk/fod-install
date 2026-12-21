@@ -900,8 +900,10 @@ verify_client_stopped() {
 # Kontrola gotowosci do odzyskania klienta, bez uruchamiania kontenera.
 # Blokada jest tylko probowana; frontend musi przejac ja samodzielnie.
 verify_client_recovery_ready() (
-  local lock="$1" actual_lock policy contents
+  local lock="$1" expected_id="$2" actual_lock policy contents
+  [[ "$expected_id" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid expected recovery container ID"
   verify_client_identity
+  [[ "$id" == "$expected_id" ]] || fail "Recovery container ID changed"
   verify_client_stopped
   policy="$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$id")" ||
     fail "Cannot inspect Docker restart policy"
