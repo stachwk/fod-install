@@ -8,7 +8,7 @@ info() { printf 'FOD supervisor: %s\n' "$*"; }
 [[ $# == 10 ]] || fail "Expected action runtime ID name target project mount fs schema version"
 action="$1" runtime="$2" expected="$3" name="$4" TARGET="$5" project="$6" path="$7" fs="$8" schema="$9" version="${10}"
 [[ "$EUID" == 0 ]] || fail "Root required"
-[[ "$action" == supervise || "$action" == stop ]] || fail "Invalid action"
+[[ "$action" == supervise || "$action" == stop || "$action" == begin ]] || fail "Invalid action"
 [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid container ID"
 [[ "$TARGET" == /* && "$path" == /* && "$runtime" == /* ]] || fail "Invalid paths"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$schema" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || fail "Invalid schema or version"
@@ -29,8 +29,12 @@ fi
 # Nie tworz ani nie kasuj markera STOP w supervisorze.
 [[ -d "$runtime" && ! -L "$runtime" && "$(stat -c '%u:%a' "$runtime")" == 0:700 ]] || fail "Invalid runtime"
 [[ -f "$runtime/lifecycle.lock" && ! -L "$runtime/lifecycle.lock" ]] || fail "Missing lifecycle lock"
-[[ ! -e "$runtime/stopping" && ! -L "$runtime/stopping" ]] || fail "Administrative stop requested"
 lock="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/fod/mount-session.lock"}}{{.Source}}{{end}}{{end}}' "$expected")" || fail "Cannot inspect session lock"
+if [[ "$action" == begin ]]; then
+  recovery_admin_begin "$runtime" "$expected" "$lock" "$schema" "$version" || fail "Explicit activation failed"
+  exit 0
+fi
+[[ ! -e "$runtime/stopping" && ! -L "$runtime/stopping" ]] || fail "Administrative stop requested"
 recovery_ready() {
   [[ ! -e "$runtime/stopping" && ! -L "$runtime/stopping" ]] || return 1
   [[ "$1" == "$expected" ]] || return 1

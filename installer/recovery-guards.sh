@@ -4,7 +4,7 @@
 verify_client_stopped() {
   local stopped_state layer
   stopped_state="$(docker inspect -f '{{.State.Status}}' "$id")" || fail "Cannot verify stopped container"
-  [[ "$stopped_state" == exited ]] || fail "Client shutdown not confirmed: $stopped_state"
+  [[ "$stopped_state" == exited || ( "${recovery_allow_created:-0}" == 1 && "$stopped_state" == created ) ]] || fail "Client shutdown not confirmed: $stopped_state"
   layer="$(mount_state)" || fail "Cannot verify mount after shutdown"
   [[ "$layer" == bind ]] || fail "Client mount is not released: $layer"
 }

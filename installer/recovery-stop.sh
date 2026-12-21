@@ -12,11 +12,11 @@ recovery_stop_checked() (
   case "$state" in
     running)
       recovery_bounded_command 60 2 /usr/bin/docker stop --signal SIGTERM --timeout -1 "$expected" >/dev/null || return 1 ;;
-    exited) ;;
+    exited|created) ;;
     *) return 1 ;;
   esac
   state="$(recovery_bounded_command 10 2 /usr/bin/docker inspect -f '{{.State.Status}}' "$expected")" || return 1
-  [[ "$state" == exited ]] || return 1
+  [[ "$state" == exited || "$state" == created ]] || return 1
   layer="$(mount_state)" || return 1
   [[ "$layer" == bind ]] || return 1
   # Kontrola blokady sesji pozostaje osobnym warunkiem configure/uninstall.

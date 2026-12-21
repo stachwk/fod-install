@@ -34,6 +34,8 @@ recovery_admin_cancel() (
 recovery_admin_begin() (
   [[ $# == 5 && "$EUID" == 0 ]] || return 2
   local runtime="$1" expected="$2" lock="$3" schema="$4" version="$5"
+  # Stan created jest dozwolony tylko przy jawnym uruchomieniu.
+  local recovery_allow_created=1
   [[ "$runtime" == /* && -d "$runtime" && ! -L "$runtime" && "$(stat -c '%u:%a' "$runtime")" == 0:700 ]] || return 1
   [[ -f "$runtime/lifecycle.lock" && ! -L "$runtime/lifecycle.lock" && "$(stat -c '%u:%a:%h' "$runtime/lifecycle.lock")" == 0:600:1 ]] || return 1
   exec 7<"$runtime/lifecycle.lock" || return 1
