@@ -41,7 +41,10 @@ uninstall --apply removes the stopped client container and its systemd units.
 --stop first sends SIGTERM to the client.
 uninstall pg --apply removes only a stopped container created by install pg. Data and network are preserved.
 Client removal preserves configuration, the base mount, and data. Docker, systemd, and flock are required.
-New clients use /srv/fod/mounts/fod/<project>/<session>. Use --mount-dir to select an exact path for a new installation.
+--target selects the client configuration directory (default /opt/fod).
+--mount-dir selects the exact host path exposing FOD resources for a new client.
+Without --mount-dir, new clients use /srv/fod/mounts/fod/<project>/<session>.
+Use --dry-run to review both paths, then --apply to confirm installation.
 For the client, --in-place adds a new,
 versioned configuration to an existing target without overwriting .env,
 fod.ini, or compose.yaml. --apply prepares the installation and systemd units.
@@ -780,6 +783,7 @@ validate_client_start() {
     grep -Fxq "Restart=no" "$unit" &&
     grep -Fxq "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t -1 fod" "$unit" &&
     [[ -f "/usr/local/libexec/fod/client-wait-v1.sh" && ! -L "/usr/local/libexec/fod/client-wait-v1.sh" ]] &&
+    [[ "$(stat -c '%u:%a' /usr/local/libexec/fod/client-wait-v1.sh)" == 0:755 ]] &&
     cmp -s "$SCRIPT_DIR/installer/client-wait.sh" "/usr/local/libexec/fod/client-wait-v1.sh" ||
     fail "Unknown supervised client start command"
 }
@@ -1248,6 +1252,9 @@ if (( IN_PLACE )); then
   [[ "$old_state" != running && "$old_state" != restarting ]] || fail "The old FOD container is still running. Stop it gracefully before installation"
 fi
 
+info "INSTALL PATHS: configuration=$TARGET resources=$MOUNT"
+info "STORAGE: PostgreSQL database=$PG_DATABASE schema=$PG_SCHEMA; resources are exposed through FUSE, not stored in the local mount directory."
+info "Mount path selection: --mount-dir DIR (new installation); review with --dry-run before --apply."
 if (( ! APPLY )); then
   info "PLAN: target=$TARGET mount=$MOUNT project=$PROJECT network=$NETWORK mode=$MODE_REPORT allow_other=${ACCESS:-false} units=$client_unit,$mount_unit"
   info "DRY RUN: no files, containers, PostgreSQL instances, or mounts were changed."
