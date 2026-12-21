@@ -751,7 +751,8 @@ read_installation() {
     fail "Missing $TARGET referenced by $unit. Check uninstall client --orphaned-units --dry-run"
   fi
   [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ &&
-     "$stop" == "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t 30 fod" &&
+     ( "$stop" == "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t 30 fod" ||
+       "$stop" == "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t -1 fod" ) &&
      "${override%/*}" == "$TARGET" && "${override##*/}" =~ ^compose(-[0-9.]+)?\.override\.yaml$ ]] || fail "Unknown Compose command in $unit"
   if (( ORPHANED )); then
     remove_orphaned_units
@@ -777,6 +778,7 @@ validate_client_start() {
     grep -Fxq "ExecStartPre=$compose" "$unit" &&
     grep -Fxq "Type=exec" "$unit" &&
     grep -Fxq "Restart=no" "$unit" &&
+    grep -Fxq "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t -1 fod" "$unit" &&
     [[ -f "/usr/local/libexec/fod/client-wait-v1.sh" && ! -L "/usr/local/libexec/fod/client-wait-v1.sh" ]] &&
     cmp -s "$SCRIPT_DIR/installer/client-wait.sh" "/usr/local/libexec/fod/client-wait-v1.sh" ||
     fail "Unknown supervised client start command"
@@ -1455,7 +1457,7 @@ WorkingDirectory=${TARGET}
 ExecStartPre=/bin/sh -c 'for i in \$(seq 1 60); do /usr/bin/docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" ${PG_CONTAINER} 2>/dev/null | /usr/bin/grep -Eq "^(healthy|running)$" && exit 0; /bin/sleep 2; done; exit 1'
 ExecStartPre=/usr/bin/docker compose ${COMPOSE_ARGS} up -d --no-deps fod
 ExecStart=/usr/local/libexec/fod/client-wait-v1.sh ${CONTAINER_NAME} ${TARGET} ${PROJECT} ${MOUNT} ${FSNAME}
-ExecStop=/usr/bin/docker compose ${COMPOSE_ARGS} stop -t 30 fod
+ExecStop=/usr/bin/docker compose ${COMPOSE_ARGS} stop -t -1 fod
 TimeoutStartSec=150
 TimeoutStopSec=45
 
