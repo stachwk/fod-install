@@ -948,6 +948,7 @@ configure_client() {
     # SIGTERM bez wymuszonego SIGKILL. Poczekaj na zwolnienie montowania przez FUSE.
     stop_legacy_client
     systemctl stop "$client_unit" || fail "Cannot stop client unit"
+    verify_client_stopped
   fi
   exec 9<"$lock" && flock -n 9 || fail "Client session is still locked"
   [[ "$(mount_state)" == bind && -z "$(find "$path" -mindepth 1 -maxdepth 1 -print -quit || echo error)" ]] || fail "Expected empty shared bind after shutdown"
