@@ -23,7 +23,16 @@ recovery_bounded_command() {
   [[ "$3" == /usr/bin/docker ]] || return 1
   case "$4" in
     inspect)
-      case "$6" in
+      # Health inspect zawiera dodatkowe argumenty --type container.
+      local format
+      if [[ "$5" == --type && "$6" == container && "$7" == -f ]]; then
+        format="$8"
+      elif [[ "$5" == -f ]]; then
+        format="$6"
+      else
+        return 1
+      fi
+      case "$format" in
         *Mounts*) echo "$TEST_DIR/fod-mount-session.lock" ;;
         *RestartPolicy*) echo no ;;
         *StartedAt*)
@@ -64,7 +73,7 @@ run() {
 # Oczekiwany blad petli po kontrolowanym zakonczeniu testu.
 rc=0
 run supervise || rc=$?
-[[ "$rc" == 2 && -f "$TMP/started" ]] || exit 1
+[[ "$rc" == 2 && -f "$TMP/started" ]] || { echo "FAIL supervisor recovery: rc=$rc, start not confirmed" >&2; exit 1; }
 run stop || exit 1
 [[ ! -e "$TMP/started" && -d "$TMP/runtime/stopping" ]] || exit 1
 if run supervise; then exit 1; fi
