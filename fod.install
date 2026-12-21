@@ -769,17 +769,16 @@ read_installation() {
 
 # W okresie migracji rozpoznaj stara jednostke, ale nowe instalacje tworza tylko nadzorowana.
 validate_client_start() {
-  local compose=" /usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod"
-  compose="${compose# }"
+  local compose="/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod"
   if [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=$compose" ]]; then
     return 0
   fi
-  [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=$TARGET/client-wait.sh $name $TARGET $project $path $fs" ]] &&
+  [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/local/libexec/fod/client-wait-v1.sh $name $TARGET $project $path $fs" ]] &&
     grep -Fxq "ExecStartPre=$compose" "$unit" &&
     grep -Fxq "Type=exec" "$unit" &&
     grep -Fxq "Restart=no" "$unit" &&
-    [[ -f "$TARGET/client-wait.sh" && ! -L "$TARGET/client-wait.sh" ]] &&
-    cmp -s "$SCRIPT_DIR/installer/client-wait.sh" "$TARGET/client-wait.sh" ||
+    [[ -f "/usr/local/libexec/fod/client-wait-v1.sh" && ! -L "/usr/local/libexec/fod/client-wait-v1.sh" ]] &&
+    cmp -s "$SCRIPT_DIR/installer/client-wait.sh" "/usr/local/libexec/fod/client-wait-v1.sh" ||
     fail "Unknown supervised client start command"
 }
 
@@ -1256,7 +1255,10 @@ start_client() {
   (( healthy )) || { systemctl stop "$client_unit" >/dev/null 2>&1 || true; fail "FOD did not reach health=healthy within 120 seconds"; }
   name="$CONTAINER_NAME"; project="$PROJECT"; path="$MOUNT"; fs="$FSNAME"
   verify_client_identity
-  [[ "$(mount_state)" == fuse && "$(systemctl show --value -p ActiveState "$client_unit")" == active ]] || fail "Client supervisor or FUSE mount is not active"
+  [[ "$(mount_state)" == fuse && "$(systemctl show --value -p ActiveState "$client_unit")" == active ]] || {
+    systemctl stop "$client_unit" || fail "Startup verification failed; shutdown not confirmed"
+    fail "Client supervisor or FUSE mount is not active"
+  }
   info "START: PASS (container=$CONTAINER_NAME health=healthy mount=$MOUNT)"
 }
 
@@ -1422,7 +1424,24 @@ ExecStart=/usr/bin/mount --make-rshared ${MOUNT}
 [Install]
 WantedBy=multi-user.target
 EOF_MOUNT_UNIT
-install -o root -g root -m 0755 "$SCRIPT_DIR/installer/client-wait.sh" "$TARGET/client-wait.sh" || fail "Cannot install client supervisor"
+# Nie nadpisuj wspolnego supervisora uzywanego przez inne instalacje.
+for directory in /usr/local /usr/local/libexec /usr/local/libexec/fod; do
+  [[ ! -L "$directory" ]] || fail "Unsafe supervisor directory: $directory"
+  if [[ ! -e "$directory" ]]; then
+    install -d -o root -g root -m 0755 "$directory" || fail "Cannot prepare supervisor directory"
+  fi
+  [[ -d "$directory" && "$(stat -c %u "$directory")" == 0 ]] || fail "Unsafe supervisor directory owner"
+  permissions="$(stat -c %a "$directory")" || fail "Cannot inspect supervisor directory"
+  (( (8#$permissions & 022) == 0 )) || fail "Writable supervisor directory"
+done
+supervisor=/usr/local/libexec/fod/client-wait-v1.sh
+[[ ! -L "$supervisor" ]] || fail "Unsafe supervisor symlink"
+if [[ -e "$supervisor" ]]; then
+  [[ -f "$supervisor" && "$(stat -c '%u:%a' "$supervisor")" == 0:755 ]] &&
+    cmp -s "$SCRIPT_DIR/installer/client-wait.sh" "$supervisor" || fail "Existing supervisor differs"
+else
+  install -o root -g root -m 0755 "$SCRIPT_DIR/installer/client-wait.sh" "$supervisor" || fail "Cannot install client supervisor"
+fi
 cat > "$unit" <<EOF_FOD_UNIT
 [Unit]
 Description=FOD Docker client ${VERSION}
@@ -1435,7 +1454,7 @@ Restart=no
 WorkingDirectory=${TARGET}
 ExecStartPre=/bin/sh -c 'for i in \$(seq 1 60); do /usr/bin/docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" ${PG_CONTAINER} 2>/dev/null | /usr/bin/grep -Eq "^(healthy|running)$" && exit 0; /bin/sleep 2; done; exit 1'
 ExecStartPre=/usr/bin/docker compose ${COMPOSE_ARGS} up -d --no-deps fod
-ExecStart=${TARGET}/client-wait.sh ${CONTAINER_NAME} ${TARGET} ${PROJECT} ${MOUNT} ${FSNAME}
+ExecStart=/usr/local/libexec/fod/client-wait-v1.sh ${CONTAINER_NAME} ${TARGET} ${PROJECT} ${MOUNT} ${FSNAME}
 ExecStop=/usr/bin/docker compose ${COMPOSE_ARGS} stop -t 30 fod
 TimeoutStartSec=150
 TimeoutStopSec=45
