@@ -28,3 +28,24 @@ recovery_admin_cancel() (
   exec 7<"$runtime/lifecycle.lock" || return 1
   flock -w 120 7 || return 1
 )
+
+# Tylko jawny start uslugi, po zakonczeniu poprzedniego zadania systemd.
+# Wywolujacy musi zapewnic serializacje z administracyjnym STOP.
+recovery_admin_begin() (
+  [[ $# == 5 && "$EUID" == 0 ]] || return 2
+  local runtime="$1" expected="$2" lock="$3" schema="$4" version="$5"
+  [[ "$runtime" == /* && -d "$runtime" && ! -L "$runtime" && "$(stat -c '%u:%a' "$runtime")" == 0:700 ]] || return 1
+  [[ -f "$runtime/lifecycle.lock" && ! -L "$runtime/lifecycle.lock" && "$(stat -c '%u:%a:%h' "$runtime/lifecycle.lock")" == 0:600:1 ]] || return 1
+  exec 7<"$runtime/lifecycle.lock" || return 1
+  flock -n 7 || return 1
+  # Zachowaj marker az do potwierdzenia gotowosci poprzedniej sesji.
+  verify_client_recovery_ready "$lock" "$expected" || return 1
+  if [[ -e "$runtime/stopping" || -L "$runtime/stopping" ]]; then
+    [[ -d "$runtime/stopping" && ! -L "$runtime/stopping" ]] || return 1
+    rmdir -- "$runtime/stopping" || return 1
+  fi
+  if ! recovery_start_checked "$expected" "$lock" "$schema" "$version"; then
+    mkdir -- "$runtime/stopping" 2>/dev/null || :
+    return 1
+  fi
+)
