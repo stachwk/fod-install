@@ -207,6 +207,7 @@ cat > "$BIN/systemctl" <<'MOCK'
 case "$*" in
   *FragmentPath*) echo "$FOD_INSTALL_SYSTEMD_DIR/${!#}" ;;
   *NeedDaemonReload*) echo no ;;
+  *"-p Restart "*) echo "${unit_restart:-no}" ;;
   *ActiveState*) echo "${unit_state:-inactive}" ;;
   'start fod-compose.service')
     echo "$*" >> "$CALL_LOG"
@@ -221,6 +222,7 @@ cat > "$BIN/docker" <<'MOCK'
 case "$*" in
   ps*) echo "${existing_client:-}" ;;
   *'.Id'*) printf '%064d\n' 1 ;;
+  *HostConfig.RestartPolicy.Name*) echo "${docker_restart:-no}" ;;
   *working_dir*) echo "$fixture|demo|fod|${fixture%/*}/demo" ;;
   compose*) exit 0 ;;
   *Config.Env*)
@@ -281,6 +283,12 @@ done
   if (( EUID == 0 )); then
     export existing_client=fod-client-0123456789abcdef mock_state=running unit_state=active
     echo "2 1 0:7 / $TMP/demo rw shared:2 - fuse fod:demo:0123456789abcdef rw" >> "$TMP/mountinfo"
+    for policy in unit_restart=always docker_restart=unless-stopped; do
+      if env "$policy" "${config[@]}" --allow-other --apply >"$TMP/out" 2>&1; then exit 1; fi
+      grep -Fq "Automatic restart enabled" "$TMP/out"
+      [[ ! -e "$fixture/stopped" && ! -s "$LOG" ]]
+      grep -Fxq "allow_other = false" "$fixture/fod.ini"
+    done
     "${config[@]}" --allow-other --apply >"$TMP/out"
     grep -Fxq 'allow_other = true' "$fixture/fod.ini"
     grep -Fxq '      FOD_ALLOW_OTHER: "true"' "$fixture/compose.override.yaml"

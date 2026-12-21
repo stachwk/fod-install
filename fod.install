@@ -849,6 +849,15 @@ verify_client_identity() {
   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | grep -Fx "FOD_FUSE_FSNAME=$fs" >/dev/null || fail "FUSE session mismatch"
 }
 
+# Dotychczasowa procedura stop wymaga wylaczonych automatycznych restartow.
+stop_legacy_client() {
+  local policy restart
+  policy="$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$id")" || fail "Cannot inspect Docker restart policy"
+  restart="$(systemctl show --value -p Restart "$client_unit")" || fail "Cannot inspect systemd restart policy"
+  [[ "$policy" == no && "$restart" == no ]] || fail "Automatic restart enabled; refusing legacy shutdown"
+  timeout 40 docker stop --signal SIGTERM --timeout -1 "$id" >/dev/null || fail "Client shutdown not confirmed"
+}
+
 # Zmieniamy tylko ustawienia klienta. Zachowujemy projekt, obraz, blokade i sesje FUSE.
 configure_client() {
   local ini="$TARGET/fod.ini" active layer tmp current mode lock running=0
@@ -909,7 +918,7 @@ configure_client() {
   info "Backup: $tmp"
   if (( running )); then
     # SIGTERM bez wymuszonego SIGKILL. Poczekaj na zwolnienie montowania przez FUSE.
-    timeout 40 docker stop --signal SIGTERM --timeout -1 "$id" >/dev/null || fail "Client shutdown not confirmed"
+    stop_legacy_client
     systemctl stop "$client_unit" || fail "Cannot stop client unit"
   fi
   exec 9<"$lock" && flock -n 9 || fail "Client session is still locked"
@@ -1004,7 +1013,7 @@ if [[ "$ACTION" == uninstall ]]; then
     [[ -f "$lock" && ! -L "$lock" ]] || fail "Unknown session lock"
   if (( STOP )) && [[ "$(docker inspect -f '{{.State.Status}}' "$id")" == running ]]; then
     [[ "$(mount_state)" == fuse ]] || fail "FUSE session is not verified"
-    timeout 40 docker stop --signal SIGTERM --timeout -1 "$id" >/dev/null || fail "Could not confirm client shutdown"
+    stop_legacy_client
   fi
   exec 9<"$lock" || fail "Session lock is missing"
   flock -n 9 || fail "FOD session is active. Stop the client first or use uninstall client --stop --apply"
