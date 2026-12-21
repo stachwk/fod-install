@@ -777,6 +777,15 @@ validate_client_start() {
   if [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=$compose" ]]; then
     return 0
   fi
+  # Sprawdz wszystkie katalogi nadrzedne przed zaakceptowaniem supervisora.
+  local directory permissions
+  for directory in / /usr /usr/local /usr/local/libexec /usr/local/libexec/fod; do
+    [[ -d "$directory" && ! -L "$directory" && "$(stat -c %u "$directory")" == 0 ]] ||
+      fail "Unsafe supervisor directory: $directory"
+    permissions="$(stat -c %a "$directory")" || fail "Cannot inspect supervisor directory"
+    [[ "$permissions" =~ ^[0-7]{3,4}$ ]] || fail "Invalid supervisor directory permissions"
+    (( (8#$permissions & 022) == 0 )) || fail "Writable supervisor directory: $directory"
+  done
   [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/local/libexec/fod/client-wait-v1.sh $name $TARGET $project $path $fs" ]] &&
     grep -Fxq "ExecStartPre=$compose" "$unit" &&
     grep -Fxq "Type=exec" "$unit" &&
