@@ -7,7 +7,8 @@ TMP="$(mktemp -d)" || exit 1
 trap 'rm -rf -- "$TMP"' EXIT
 fail() { echo "ERROR: $*" >&2; exit 2; }
 # Wyodrebnij funkcje, nie uruchamiaj calego instalatora.
-for fn in verify_client_stopped verify_client_unit_stopped prepare_supervisor_directories; do
+source "$ROOT/installer/recovery-guards.sh" || exit 1
+for fn in verify_client_unit_stopped prepare_supervisor_directories; do
   awk -v fn="$fn" '$0 == fn "() {" {p=1} p {print} p && /^}$/ {exit}' "$ROOT/fod.install" > "$TMP/$fn.sh"
   grep -Fxq "$fn() {" "$TMP/$fn.sh" || exit 1
   source "$TMP/$fn.sh"
@@ -50,9 +51,6 @@ ln -s "$TMP" "$TEST_DIR" || exit 1
 check 2 prepare_supervisor_directories no
 check 2 prepare_supervisor_directories yes
 # Testuj preflight na rzeczywistym pliku blokady i pustym katalogu.
-awk '/^verify_client_recovery_ready\(\) \($/{p=1} p{print} p && /^\)$/{exit}' "$ROOT/fod.install" > "$TMP/recovery.sh"
-grep -Fxq 'verify_client_recovery_ready() (' "$TMP/recovery.sh" || exit 1
-source "$TMP/recovery.sh"
 TARGET="$TMP/target"
 path="$TMP/mount"
 mkdir "$TARGET" "$path" || exit 1
