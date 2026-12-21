@@ -772,20 +772,28 @@ read_installation() {
 }
 
 # W okresie migracji rozpoznaj stara jednostke, ale nowe instalacje tworza tylko nadzorowana.
-validate_client_start() {
-  local compose="/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod"
-  if [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=$compose" ]]; then
-    return 0
-  fi
-  # Sprawdz wszystkie katalogi nadrzedne przed zaakceptowaniem supervisora.
-  local directory permissions
+# Wspolna kontrola katalogow supervisora; tworzenie tylko podczas instalacji.
+prepare_supervisor_directories() {
+  local create="$1" directory permissions
   for directory in / /usr /usr/local /usr/local/libexec /usr/local/libexec/fod; do
-    [[ -d "$directory" && ! -L "$directory" && "$(stat -c %u "$directory")" == 0 ]] ||
+    [[ ! -L "$directory" ]] || fail "Unsafe supervisor directory: $directory"
+    if [[ ! -e "$directory" && "$create" == yes ]]; then
+      install -d -o root -g root -m 0755 "$directory" || fail "Cannot prepare supervisor directory"
+    fi
+    [[ -d "$directory" && "$(stat -c %u "$directory")" == 0 ]] ||
       fail "Unsafe supervisor directory: $directory"
     permissions="$(stat -c %a "$directory")" || fail "Cannot inspect supervisor directory"
     [[ "$permissions" =~ ^[0-7]{3,4}$ ]] || fail "Invalid supervisor directory permissions"
     (( (8#$permissions & 022) == 0 )) || fail "Writable supervisor directory: $directory"
   done
+}
+
+validate_client_start() {
+  local compose="/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod"
+  if [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=$compose" ]]; then
+    return 0
+  fi
+  prepare_supervisor_directories no
   [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/local/libexec/fod/client-wait-v1.sh $name $TARGET $project $path $fs" ]] &&
     grep -Fxq "ExecStartPre=$compose" "$unit" &&
     grep -Fxq "Type=exec" "$unit" &&
@@ -1455,15 +1463,7 @@ ExecStart=/usr/bin/mount --make-rshared ${MOUNT}
 WantedBy=multi-user.target
 EOF_MOUNT_UNIT
 # Nie nadpisuj wspolnego supervisora uzywanego przez inne instalacje.
-for directory in /usr/local /usr/local/libexec /usr/local/libexec/fod; do
-  [[ ! -L "$directory" ]] || fail "Unsafe supervisor directory: $directory"
-  if [[ ! -e "$directory" ]]; then
-    install -d -o root -g root -m 0755 "$directory" || fail "Cannot prepare supervisor directory"
-  fi
-  [[ -d "$directory" && "$(stat -c %u "$directory")" == 0 ]] || fail "Unsafe supervisor directory owner"
-  permissions="$(stat -c %a "$directory")" || fail "Cannot inspect supervisor directory"
-  (( (8#$permissions & 022) == 0 )) || fail "Writable supervisor directory"
-done
+prepare_supervisor_directories yes
 supervisor=/usr/local/libexec/fod/client-wait-v1.sh
 [[ ! -L "$supervisor" ]] || fail "Unsafe supervisor symlink"
 if [[ -e "$supervisor" ]]; then
