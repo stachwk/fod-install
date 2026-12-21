@@ -20,8 +20,8 @@ TMP="$(mktemp -d)" || exit 1
 trap 'rm -rf -- "$TMP"' EXIT
 touch "$TMP/pass" || exit 1
 chmod 600 "$TMP/pass" || exit 1
-env() {
-  [[ "$*" == *"PGCONNECT_TIMEOUT=5"* && "$*" == *"default_transaction_read_only=on"* && "$*" == *"statement_timeout=5000"* && "$*" == *"timeout -k 2 15 psql -Xw"* && "$*" == *"-h db.example -p 5432 -U foduser -d foddbname"* ]] || return 1
+recovery_bounded_command() {
+  [[ "$*" == "15 2 /usr/bin/env -i "* && "$*" == *"PGCONNECT_TIMEOUT=5"* && "$*" == *"default_transaction_read_only=on"* && "$*" == *"statement_timeout=5000"* && "$*" == *"/usr/bin/psql -Xw"* && "$*" == *"-h db.example -p 5432 -U foduser -d foddbname"* ]] || return 1
   printf '%s\n' "${MOCK_RESULT:-44|3.5.28|false}"
   return "${MOCK_RC:-0}"
 }

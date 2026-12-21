@@ -13,6 +13,36 @@ recovery_schema_compatible() {
   [[ "$first" == "$minimum" ]]
 }
 
+# Ogranicz czas pojedynczego procesu bez zaleznosci od coreutils timeout.
+# Popen nie uruchamia powloki; sygnaly trafiaja do procesu potomnego.
+recovery_bounded_command() {
+  /usr/bin/python3 -c '
+import subprocess
+import sys
+
+try:
+    limit, grace = map(float, sys.argv[1:3])
+    if not (0 < limit <= 300 and 0 < grace <= 30):
+        sys.exit(125)
+    proc = subprocess.Popen(sys.argv[3:])
+    try:
+        rc = proc.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        # Najpierw pozwol procesowi zakonczyc sie lagodnie.
+        proc.terminate()
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            # Wymus zakonczenie procesu ignorujacego SIGTERM.
+            proc.kill()
+            proc.wait()
+        sys.exit(124)
+    sys.exit(rc if rc >= 0 else 128 - rc)
+except (OSError, ValueError, IndexError):
+    sys.exit(125)
+' "$@"
+}
+
 # Uzyj jawnego adresu i konta klienta; haslo dostarcza chroniony PGPASSFILE.
 # Nie korzystaj z domyslnego lokalnego gniazda ani z profilu psql.
 recovery_postgres_ready() (
@@ -24,9 +54,9 @@ recovery_postgres_ready() (
   [[ "$passfile" == /* && -f "$passfile" && ! -L "$passfile" ]] || return 2
   [[ "$(stat -c '%u:%a' "$passfile")" == "$(id -u):600" ]] || return 2
   # Usun odziedziczone ustawienia libpq, aby nie zmienily celu polaczenia.
-  result="$(env -i PATH=/usr/bin:/bin LC_ALL=C PGPASSFILE="$passfile" PGCONNECT_TIMEOUT=5 \
+  result="$(recovery_bounded_command 15 2 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C PGPASSFILE="$passfile" PGCONNECT_TIMEOUT=5 \
     PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=5000' \
-    timeout -k 2 15 psql -Xw -v ON_ERROR_STOP=1 -h "$host" -p "$port" -U "$user" -d "$db" -Atqc \
+    /usr/bin/psql -Xw -v ON_ERROR_STOP=1 -h "$host" -p "$port" -U "$user" -d "$db" -Atqc \
     "SELECT schema_number::text || '|' || minimum_client_version || '|' || upgrade_in_progress::text FROM \"$schema\".schema_version")" || return 1
   recovery_schema_compatible "$result" "$version"
 )
