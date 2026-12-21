@@ -14,3 +14,22 @@ done
 if recovery_schema_compatible '44|3.5.28|false' invalid; then exit 1; fi
 if recovery_schema_compatible; then exit 1; fi
 echo "OK recovery PostgreSQL schema"
+
+# Symuluj transport bez kontaktu z rzeczywista baza.
+TMP="$(mktemp -d)" || exit 1
+trap 'rm -rf -- "$TMP"' EXIT
+touch "$TMP/pass" || exit 1
+chmod 600 "$TMP/pass" || exit 1
+env() {
+  [[ "$*" == *"PGCONNECT_TIMEOUT=5"* && "$*" == *"default_transaction_read_only=on"* && "$*" == *"statement_timeout=5000"* && "$*" == *"timeout -k 2 15 psql -Xw"* && "$*" == *"-h db.example -p 5432 -U foduser -d foddbname"* ]] || return 1
+  printf '%s\n' "${MOCK_RESULT:-44|3.5.28|false}"
+  return "${MOCK_RC:-0}"
+}
+probe() { recovery_postgres_ready db.example 5432 foddbname foduser fod 3.5.28 "$TMP/pass"; }
+probe || exit 1
+if MOCK_RC=124 probe; then exit 1; fi
+if MOCK_RESULT='44|3.5.28|true' probe; then exit 1; fi
+if recovery_postgres_ready db.example 65536 foddbname foduser fod 3.5.28 "$TMP/pass"; then exit 1; fi
+chmod 644 "$TMP/pass" || exit 1
+if probe; then exit 1; fi
+echo "OK recovery PostgreSQL probe"
