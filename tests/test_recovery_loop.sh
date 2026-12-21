@@ -22,11 +22,16 @@ if recovery_wait_status invalid; then exit 1; fi
 rc=0
 recovery_supervise "$ID" || rc=$?
 [[ "$rc" == 2 ]] || exit 1
-recovery_healthy_since() { :; }
-recovery_monotonic_seconds() { echo 100; }
+source "$ROOT/installer/recovery-health.sh" || exit 1
 recovery_delay() { return "${MOCK_DELAY:-0}"; }
 recovery_ready() { [[ "$1" == "$ID" && "${MOCK_READY:-yes}" == yes ]]; }
 recovery_start() { [[ "$1" == "$ID" ]] || return 1; echo start >> "$TMP/starts"; }
+recovery_health_sample() {
+  local n=0
+  [[ "$1" == "$ID" ]] || return 1
+  if [[ -f "$TMP/starts" ]]; then n="$(wc -l < "$TMP/starts")"; fi
+  printf 'exited|2026-12-21T12:00:0%sZ\n' "$n"
+}
 rc=0
 recovery_supervise "$ID" || rc=$?
 [[ "$rc" == 1 && "$(wc -l < "$TMP/starts")" == 5 ]] || exit 1
@@ -37,4 +42,28 @@ MOCK_READY=no recovery_supervise "$ID" || rc=$?
 rc=0
 MOCK_DELAY=130 recovery_supervise "$ID" || rc=$?
 [[ "$rc" == 1 && ! -e "$TMP/starts" ]] || exit 1
+# Symuluj probki zdrowia i zegara; bez rzeczywistego oczekiwania.
+recovery_health_sample() {
+  local n
+  n="$(cat "$TMP/sample")" || return 1
+  echo "$((n+1))" >"$TMP/sample"
+  if (( n == 0 )); then echo 'exited|2026-12-21T12:00:00Z'
+  elif (( n <= 63 )); then echo 'healthy|2026-12-21T12:00:01Z'
+  elif (( n == 64 )); then echo 'exited|2026-12-21T12:00:01Z'
+  else return 1; fi
+}
+recovery_clock_sample() {
+  local n
+  n="$(cat "$TMP/sample")" || return 1
+  printf '%s %s\n' "$((n*5000))" "$((n*5000))"
+}
+# Sprawdz reset budzetu przez obserwacje argumentu polityki.
+recovery_next_attempt() {
+  echo "$1" >>"$TMP/budget"
+  echo "$(($1+1))"
+}
+echo 0 >"$TMP/sample"
+rc=0
+recovery_supervise "$ID" || rc=$?
+[[ "$rc" == 1 && "$(cat "$TMP/budget")" == $'0\n0' ]] || exit 1
 echo "OK recovery loop"

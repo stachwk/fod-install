@@ -10,26 +10,50 @@ recovery_wait_status() {
   printf '%s\n' "$status"
 }
 
-# Petla korzysta z jawnych funkcji integracyjnych.
-# Brak kontroli gotowosci lub restartu oznacza odmowe, nie restart.
+# Monitoruj zdrowie podczas pracy; restartuj tylko po potwierdzonym exit.
 recovery_supervise() {
-  local id="$1" attempts=0 status start end elapsed
-  declare -F recovery_ready >/dev/null || return 2
-  declare -F recovery_start >/dev/null || return 2
-  declare -F recovery_healthy_since >/dev/null || return 2
+  [[ $# == 1 && "$1" =~ ^[a-f0-9]{64}$ ]] || return 2
+  local id="$1" attempts=0 stable=0 sample state started generation= previous= previous_boot= clock now boot
+  local hook
+  for hook in recovery_ready recovery_start recovery_health_sample recovery_clock_sample recovery_stable_step; do
+    declare -F "$hook" >/dev/null || return 2
+  done
   while :; do
-    status="$(recovery_wait_status "$id")" || return 1
-    echo "FOD container $id exited with status $status" >&2
-    # Czas stabilnej pracy musi pochodzic z kontroli zdrowia klienta.
-    start="$(recovery_healthy_since "$id")" || return 1
-    end="$(recovery_monotonic_seconds)" || return 1
-    elapsed=0
-    if [[ -n "$start" ]]; then
-      elapsed="$(recovery_elapsed_seconds "$start" "$end")" || return 1
-    fi
-    attempts="$(recovery_next_attempt "$attempts" "$elapsed")" || return 1
-    recovery_delay || return 1
-    recovery_ready "$id" || return 1
-    recovery_start "$id" || return 1
+    sample="$(recovery_health_sample "$id")" || return 1
+    state="${sample%%|*}"
+    started="${sample#*|}"
+    [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$ ]] || return 1
+    [[ -z "$generation" || "$generation" == "$started" ]] || return 1
+    generation="$started"
+    case "$state" in
+      exited)
+        attempts="$(recovery_next_attempt "$attempts" 0)" || return 1
+        recovery_delay || return 1
+        recovery_ready "$id" || return 1
+        recovery_start "$id" || return 1
+        # Nowe uruchomienie musi miec nowy StartedAt.
+        sample="$(recovery_health_sample "$id")" || return 1
+        started="${sample#*|}"
+        [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$ && "$started" != "$generation" ]] || return 1
+        generation="$started"
+        stable=0 previous= previous_boot=
+        ;;
+      healthy)
+        clock="$(recovery_clock_sample)" || return 1
+        [[ "$clock" =~ ^([0-9]{1,15})\ ([0-9]{1,15})$ ]] || return 1
+        now="${BASH_REMATCH[1]}" boot="${BASH_REMATCH[2]}"
+        if [[ -n "$previous" ]]; then
+          stable="$(recovery_stable_step "$previous" "$previous_boot" "$now" "$boot" "$stable" 1)" || return 1
+        fi
+        previous="$now" previous_boot="$boot"
+        if (( stable >= 300000 )); then attempts=0; fi
+        recovery_delay || return 1
+        ;;
+      unhealthy)
+        stable=0 previous= previous_boot=
+        recovery_delay || return 1
+        ;;
+      *) return 1 ;;
+    esac
   done
 }
