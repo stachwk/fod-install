@@ -41,7 +41,10 @@ uninstall --apply removes the stopped client container and its systemd units.
 --stop first sends SIGTERM to the client.
 uninstall pg --apply removes only a stopped container created by install pg. Data and network are preserved.
 Client removal preserves configuration, the base mount, and data. Docker, systemd, and flock are required.
-New clients use /srv/fod/mounts/fod/<project>/<session>. Use --mount-dir to select an exact path for a new installation.
+--target selects the client configuration directory (default /opt/fod).
+--mount-dir selects the exact host path exposing FOD resources for a new client.
+Without --mount-dir, new clients use /srv/fod/mounts/fod/<project>/<session>.
+Use --dry-run to review both paths, then --apply to confirm installation.
 For the client, --in-place adds a new,
 versioned configuration to an existing target without overwriting .env,
 fod.ini, or compose.yaml. --apply prepares the installation and systemd units.
@@ -91,6 +94,37 @@ PG_SCHEMA=fod
 NETWORK=fod-pg-network
 NETWORK_EXPLICIT=0
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+verify_client_stopped() {
+  local stopped_state layer
+  stopped_state="$(docker inspect -f '{{.State.Status}}' "$id")" || fail "Cannot verify stopped container"
+  [[ "$stopped_state" == exited ]] || fail "Client shutdown not confirmed: $stopped_state"
+  layer="$(mount_state)" || fail "Cannot verify mount after shutdown"
+  [[ "$layer" == bind ]] || fail "Client mount is not released: $layer"
+}
+
+mount_state() {
+  awk -v p="$path" -v fs="$fs" '
+    $5==p {
+      n++
+      for(i=7;i<=NF;i++) if($i=="-") {
+        if($(i+1)=="fuse" && $(i+2)==fs && $4=="/") {
+          group=""
+          for(j=7;j<i;j++) if($j~/^shared:[0-9]+$/) group=$j
+          if(++fuse==1) {dev=$3; peer=group}
+          else if(dev!=$3 || !group || peer!=group) foreign=1
+        }
+        else if($4==p && $(i+1)~/^(ext4|xfs)$/ && / shared:[0-9]+ /) bind++
+        break
+      }
+    }
+    $5!=p && (index($5,p"/")==1 || index($0," "fs" ")) {foreign=1}
+    END {
+      if(foreign || n!=bind+fuse || bind>1 || fuse>2 || (fuse==2 && bind!=1)) print "ambiguous"
+      else if(fuse) print "fuse"
+      else if(bind) print "bind"
+      else print "absent"
+    }' /proc/self/mountinfo
+}
 SYSTEMD_DIR="${FOD_INSTALL_SYSTEMD_DIR:-/etc/systemd/system}"
 LOCK_FILE="${FOD_INSTALL_LOCK_FILE:-/run/lock/fod.install.lock}"
 DRY_RUN=0
@@ -751,7 +785,8 @@ read_installation() {
     fail "Missing $TARGET referenced by $unit. Check uninstall client --orphaned-units --dry-run"
   fi
   [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ &&
-     "$stop" == "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t 30 fod" &&
+     ( "$stop" == "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t 30 fod" ||
+       "$stop" == "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t -1 fod" ) &&
      "${override%/*}" == "$TARGET" && "${override##*/}" =~ ^compose(-[0-9.]+)?\.override\.yaml$ ]] || fail "Unknown Compose command in $unit"
   if (( ORPHANED )); then
     remove_orphaned_units
@@ -765,6 +800,40 @@ read_installation() {
      "${fs##*:}" == "${name#fod-client-}" && "$path" =~ ^/[a-zA-Z0-9._/-]+$ &&
      "$path" != / && ( "$explicit_mount" == 0 || "$path" == "$MOUNT" ) ]] || fail "Session or path mismatch"
   grep -Fxq "        source: $path" "$override" || fail "FOD bind mount does not match"
+}
+
+# W okresie migracji rozpoznaj stara jednostke, ale nowe instalacje tworza tylko nadzorowana.
+# Wspolna kontrola katalogow supervisora; tworzenie tylko podczas instalacji.
+prepare_supervisor_directories() {
+  local create="$1" directory permissions
+  for directory in / /usr /usr/local /usr/local/libexec /usr/local/libexec/fod; do
+    [[ ! -L "$directory" ]] || fail "Unsafe supervisor directory: $directory"
+    if [[ ! -e "$directory" && "$create" == yes ]]; then
+      install -d -o root -g root -m 0755 "$directory" || fail "Cannot prepare supervisor directory"
+    fi
+    [[ -d "$directory" && "$(stat -c %u "$directory")" == 0 ]] ||
+      fail "Unsafe supervisor directory: $directory"
+    permissions="$(stat -c %a "$directory")" || fail "Cannot inspect supervisor directory"
+    [[ "$permissions" =~ ^[0-7]{3,4}$ ]] || fail "Invalid supervisor directory permissions"
+    (( (8#$permissions & 022) == 0 )) || fail "Writable supervisor directory: $directory"
+  done
+}
+
+validate_client_start() {
+  local compose="/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod"
+  if [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=$compose" ]]; then
+    return 0
+  fi
+  prepare_supervisor_directories no
+  [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/local/libexec/fod/client-wait-v1.sh $name $TARGET $project $path $fs" ]] &&
+    grep -Fxq "ExecStartPre=$compose" "$unit" &&
+    grep -Fxq "Type=exec" "$unit" &&
+    grep -Fxq "Restart=no" "$unit" &&
+    grep -Fxq "ExecStop=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override stop -t -1 fod" "$unit" &&
+    [[ -f "/usr/local/libexec/fod/client-wait-v1.sh" && ! -L "/usr/local/libexec/fod/client-wait-v1.sh" ]] &&
+    [[ "$(stat -c '%u:%a' /usr/local/libexec/fod/client-wait-v1.sh)" == 0:755 ]] &&
+    cmp -s "$SCRIPT_DIR/installer/client-wait.sh" "/usr/local/libexec/fod/client-wait-v1.sh" ||
+    fail "Unknown supervised client start command"
 }
 
 remove_orphaned_units() {
@@ -817,29 +886,6 @@ remove_orphaned_units() {
   info "UNINSTALL: PASS (orphaned units only)"
 }
 
-mount_state() {
-  awk -v p="$path" -v fs="$fs" '
-    $5==p {
-      n++
-      for(i=7;i<=NF;i++) if($i=="-") {
-        if($(i+1)=="fuse" && $(i+2)==fs && $4=="/") {
-          group=""
-          for(j=7;j<i;j++) if($j~/^shared:[0-9]+$/) group=$j
-          if(++fuse==1) {dev=$3; peer=group}
-          else if(dev!=$3 || !group || peer!=group) foreign=1
-        }
-        else if($4==p && $(i+1)~/^(ext4|xfs)$/ && / shared:[0-9]+ /) bind++
-        break
-      }
-    }
-    $5!=p && (index($5,p"/")==1 || index($0," "fs" ")) {foreign=1}
-    END {
-      if(foreign || n!=bind+fuse || bind>1 || fuse>2 || (fuse==2 && bind!=1)) print "ambiguous"
-      else if(fuse) print "fuse"
-      else if(bind) print "bind"
-      else print "absent"
-    }' /proc/self/mountinfo
-}
 
 verify_client_identity() {
   id="$(docker inspect --type container -f '{{.Id}}' "$name")" || fail "Client container is missing"
@@ -847,6 +893,27 @@ verify_client_identity() {
   identity="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{range .Mounts}}{{if eq .Destination "/mnt/fod"}}{{.Source}}{{end}}{{end}}' "$id")"
   [[ "$identity" == "$TARGET|$project|fod|$path" ]] || fail "Container belongs to a different installation"
   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | grep -Fx "FOD_FUSE_FSNAME=$fs" >/dev/null || fail "FUSE session mismatch"
+}
+
+# Potwierdz zatrzymanie supervisora i zwolnienie zasobow klienta.
+# Sam kod wyjscia systemctl stop nie jest wystarczajacy.
+verify_client_unit_stopped() {
+  local active
+  active="$(systemctl show --value -p ActiveState "$client_unit")" ||
+    fail "Cannot inspect client unit state"
+  [[ "$active" == inactive || "$active" == failed ]] ||
+    fail "Client unit is not stopped: $active"
+  verify_client_stopped
+}
+
+# Dotychczasowa procedura stop wymaga wylaczonych automatycznych restartow.
+stop_legacy_client() {
+  local policy restart
+  policy="$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$id")" || fail "Cannot inspect Docker restart policy"
+  restart="$(systemctl show --value -p Restart "$client_unit")" || fail "Cannot inspect systemd restart policy"
+  [[ "$policy" == no && "$restart" == no ]] || fail "Automatic restart enabled; refusing legacy shutdown"
+  timeout 40 docker stop --signal SIGTERM --timeout -1 "$id" >/dev/null || fail "Client shutdown not confirmed"
+  verify_client_stopped
 }
 
 # Zmieniamy tylko ustawienia klienta. Zachowujemy projekt, obraz, blokade i sesje FUSE.
@@ -864,7 +931,7 @@ configure_client() {
   fi
   [[ -f "$lock" && ! -L "$lock" ]] && grep -Fxq "        source: $lock" "$override" || fail "Unknown client lock"
   [[ -f "$ini" && ! -L "$ini" && -f "$TARGET/compose.yaml" && -f "$TARGET/.env" ]] || fail "Missing client configuration"
-  [[ "$(grep '^ExecStart=' "$unit")" == "ExecStart=/usr/bin/docker compose --env-file $TARGET/.env -p $project -f $TARGET/compose.yaml -f $override up -d --no-deps fod" ]] || fail "Unknown client start command"
+  validate_client_start
   active="$(systemctl show --value -p ActiveState "$client_unit")" || fail "Cannot read service state"
   layer="$(mount_state)" || fail "Cannot inspect mount"
   current="$(docker ps -a --filter "name=^/${name}$" --format '{{.Names}}')" || fail "Docker unavailable"
@@ -909,8 +976,9 @@ configure_client() {
   info "Backup: $tmp"
   if (( running )); then
     # SIGTERM bez wymuszonego SIGKILL. Poczekaj na zwolnienie montowania przez FUSE.
-    timeout 40 docker stop --signal SIGTERM --timeout -1 "$id" >/dev/null || fail "Client shutdown not confirmed"
+    stop_legacy_client
     systemctl stop "$client_unit" || fail "Cannot stop client unit"
+    verify_client_stopped
   fi
   exec 9<"$lock" && flock -n 9 || fail "Client session is still locked"
   [[ "$(mount_state)" == bind && -z "$(find "$path" -mindepth 1 -maxdepth 1 -print -quit || echo error)" ]] || fail "Expected empty shared bind after shutdown"
@@ -964,18 +1032,25 @@ if [[ "$ACTION" == status ]]; then
   for service in "$client_unit" "$mount_unit"; do
     state="$(systemctl show --value -p ActiveState "$service")" || fail "Cannot read state for $service"
     info "$service=$state"
+    if [[ "$service" == "$client_unit" ]]; then client_state="$state"; fi
   done
   layer="$(mount_state)" || fail "Cannot read mountinfo"
   info "mount_state=$layer"
   containers="$(docker ps -a --filter "name=^/${name}$" --format '{{.Names}}')" || fail "Docker is unavailable"
   if [[ -z "$containers" ]]; then
     [[ "$layer" == bind ]] || fail "Container is missing, mount_state=$layer"
+    [[ "$client_state" != active && "$client_state" != activating ]] || fail "Client service is active but container is missing"
     info "STATUS: PREPARED (container has not been created)"
     exit 0
   fi
   details="$(docker inspect --type container -f '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} image={{.Config.Image}}' "$name")" || fail "Cannot read container state"
   info "container_state=$details"
   [[ "$layer" != ambiguous ]] || fail "Mount state is ambiguous"
+  # Aktywna jednostka oneshot nie dowodzi, ze klient nadal dziala.
+  if [[ "$client_state" == active ]]; then
+    [[ "$details" == running\ health=* && "$layer" == fuse ]] ||
+      fail "Client service is active but FOD is not mounted and running"
+  fi
   exit 0
 fi
 
@@ -997,7 +1072,7 @@ if [[ "$ACTION" == uninstall ]]; then
     [[ -f "$lock" && ! -L "$lock" ]] || fail "Unknown session lock"
   if (( STOP )) && [[ "$(docker inspect -f '{{.State.Status}}' "$id")" == running ]]; then
     [[ "$(mount_state)" == fuse ]] || fail "FUSE session is not verified"
-    timeout 40 docker stop --signal SIGTERM --timeout -1 "$id" >/dev/null || fail "Could not confirm client shutdown"
+    stop_legacy_client
   fi
   exec 9<"$lock" || fail "Session lock is missing"
   flock -n 9 || fail "FOD session is active. Stop the client first or use uninstall client --stop --apply"
@@ -1203,6 +1278,9 @@ if (( IN_PLACE )); then
   [[ "$old_state" != running && "$old_state" != restarting ]] || fail "The old FOD container is still running. Stop it gracefully before installation"
 fi
 
+info "INSTALL PATHS: configuration=$TARGET resources=$MOUNT"
+info "STORAGE: PostgreSQL database=$PG_DATABASE schema=$PG_SCHEMA; resources are exposed through FUSE, not stored in the local mount directory."
+info "Mount path selection: --mount-dir DIR (new installation); review with --dry-run before --apply."
 if (( ! APPLY )); then
   info "PLAN: target=$TARGET mount=$MOUNT project=$PROJECT network=$NETWORK mode=$MODE_REPORT allow_other=${ACCESS:-false} units=$client_unit,$mount_unit"
   info "DRY RUN: no files, containers, PostgreSQL instances, or mounts were changed."
@@ -1222,6 +1300,12 @@ start_client() {
     sleep 2
   done
   (( healthy )) || { systemctl stop "$client_unit" >/dev/null 2>&1 || true; fail "FOD did not reach health=healthy within 120 seconds"; }
+  name="$CONTAINER_NAME"; project="$PROJECT"; path="$MOUNT"; fs="$FSNAME"
+  verify_client_identity
+  [[ "$(mount_state)" == fuse && "$(systemctl show --value -p ActiveState "$client_unit")" == active ]] || {
+    systemctl stop "$client_unit" || fail "Startup verification failed; shutdown not confirmed"
+    fail "Client supervisor or FUSE mount is not active"
+  }
   info "START: PASS (container=$CONTAINER_NAME health=healthy mount=$MOUNT)"
 }
 
@@ -1246,7 +1330,7 @@ if (( IN_PLACE )) && [[ -e "$OVERRIDE" ]]; then
   for expected in "    image: $IMAGE_REF" "    name: $NETWORK" "        source: $LOCK_BIND"; do
     grep -Fxq "$expected" "$override" || fail "Client configuration mismatch"
   done
-  grep -Fxq "ExecStart=/usr/bin/docker compose --env-file $ENV_FILE -p $PROJECT -f $BASE_COMPOSE -f $OVERRIDE up -d --no-deps fod" "$unit" || fail "Unexpected start unit"
+  validate_client_start
   layer="$(mount_state)" || fail "Cannot read mountinfo"
   if [[ "$layer" == fuse ]]; then
     [[ "$(docker inspect -f '{{.State.Running}}|{{.Config.Image}}' "$name")" == "true|$IMAGE_REF" ]] || fail "Nomatching container"
@@ -1387,6 +1471,16 @@ ExecStart=/usr/bin/mount --make-rshared ${MOUNT}
 [Install]
 WantedBy=multi-user.target
 EOF_MOUNT_UNIT
+# Nie nadpisuj wspolnego supervisora uzywanego przez inne instalacje.
+prepare_supervisor_directories yes
+supervisor=/usr/local/libexec/fod/client-wait-v1.sh
+[[ ! -L "$supervisor" ]] || fail "Unsafe supervisor symlink"
+if [[ -e "$supervisor" ]]; then
+  [[ -f "$supervisor" && "$(stat -c '%u:%a' "$supervisor")" == 0:755 ]] &&
+    cmp -s "$SCRIPT_DIR/installer/client-wait.sh" "$supervisor" || fail "Existing supervisor differs"
+else
+  install -o root -g root -m 0755 "$SCRIPT_DIR/installer/client-wait.sh" "$supervisor" || fail "Cannot install client supervisor"
+fi
 cat > "$unit" <<EOF_FOD_UNIT
 [Unit]
 Description=FOD Docker client ${VERSION}
@@ -1394,12 +1488,13 @@ Requires=docker.service ${mount_unit}
 After=docker.service ${mount_unit}
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+Type=exec
+Restart=no
 WorkingDirectory=${TARGET}
 ExecStartPre=/bin/sh -c 'for i in \$(seq 1 60); do /usr/bin/docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" ${PG_CONTAINER} 2>/dev/null | /usr/bin/grep -Eq "^(healthy|running)$" && exit 0; /bin/sleep 2; done; exit 1'
-ExecStart=/usr/bin/docker compose ${COMPOSE_ARGS} up -d --no-deps fod
-ExecStop=/usr/bin/docker compose ${COMPOSE_ARGS} stop -t 30 fod
+ExecStartPre=/usr/bin/docker compose ${COMPOSE_ARGS} up -d --no-deps fod
+ExecStart=/usr/local/libexec/fod/client-wait-v1.sh ${CONTAINER_NAME} ${TARGET} ${PROJECT} ${MOUNT} ${FSNAME}
+ExecStop=/usr/bin/docker compose ${COMPOSE_ARGS} stop -t -1 fod
 TimeoutStartSec=150
 TimeoutStopSec=45
 

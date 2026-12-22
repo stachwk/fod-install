@@ -207,6 +207,7 @@ cat > "$BIN/systemctl" <<'MOCK'
 case "$*" in
   *FragmentPath*) echo "$FOD_INSTALL_SYSTEMD_DIR/${!#}" ;;
   *NeedDaemonReload*) echo no ;;
+  *"-p Restart "*) echo "${unit_restart:-no}" ;;
   *ActiveState*) echo "${unit_state:-inactive}" ;;
   'start fod-compose.service')
     echo "$*" >> "$CALL_LOG"
@@ -221,11 +222,13 @@ cat > "$BIN/docker" <<'MOCK'
 case "$*" in
   ps*) echo "${existing_client:-}" ;;
   *'.Id'*) printf '%064d\n' 1 ;;
+  *HostConfig.RestartPolicy.Name*) echo "${docker_restart:-no}" ;;
   *working_dir*) echo "$fixture|demo|fod|${fixture%/*}/demo" ;;
   compose*) exit 0 ;;
   *Config.Env*)
     echo FOD_FUSE_FSNAME=fod:demo:0123456789abcdef
     sed -n 's/^      FOD_ALLOW_OTHER: "\(.*\)"$/FOD_ALLOW_OTHER=\1/p' "$fixture/compose.override.yaml" ;;
+  *'health='*) echo "${mock_state:-exited} health=none image=test" ;;
   *State.Health*) echo 'running|healthy' ;;
   *session.lock*) echo "$fixture/fod-mount-session.lock" ;;
   *State.Status*) if [[ -f "$fixture/stopped" ]]; then echo exited; else echo "$mock_state"; fi ;;
@@ -238,10 +241,20 @@ esac
 MOCK
 chmod +x "$BIN/systemctl" "$BIN/docker"
 : > "$LOG"
+# Kopia instalatora wymaga tego samego modulu zabezpieczen.
+mkdir -p "$TMP/installer"
 sed "s|/proc/self/mountinfo|$TMP/mountinfo|g" "$ROOT/fod.install" > "$TMP/status.sh"
 echo "1 0 8:1 $TMP/demo $TMP/demo rw shared:1 - ext4 /dev/test rw" > "$TMP/mountinfo"
 output="$(PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture")"
 grep -Fq 'STATUS: PREPARED' <<<"$output"
+# Aktywna jednostka bez klienta lub FUSE nie oznacza gotowosci.
+if unit_state=active PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture" >"$TMP/out" 2>&1; then exit 1; fi
+grep -Fq 'active but container is missing' "$TMP/out"
+for state in exited running; do
+  if unit_state=active existing_client=fod-client-0123456789abcdef mock_state="$state" PATH="$BIN:$PATH" bash "$TMP/status.sh" status --target "$fixture" >"$TMP/out" 2>&1; then exit 1; fi
+  grep -Fq 'active but FOD is not mounted and running' "$TMP/out"
+done
+[[ ! -s "$LOG" ]]
 # Ta sama instalacja moze byc odczytana po nowych nazwach, obok starych.
 (
   export FOD_INSTALL_SYSTEMD_DIR="$TMP/instance-units"
@@ -272,6 +285,12 @@ grep -Fq 'STATUS: PREPARED' <<<"$output"
   if (( EUID == 0 )); then
     export existing_client=fod-client-0123456789abcdef mock_state=running unit_state=active
     echo "2 1 0:7 / $TMP/demo rw shared:2 - fuse fod:demo:0123456789abcdef rw" >> "$TMP/mountinfo"
+    for policy in unit_restart=always docker_restart=unless-stopped; do
+      if env "$policy" "${config[@]}" --allow-other --apply >"$TMP/out" 2>&1; then exit 1; fi
+      grep -Fq "Automatic restart enabled" "$TMP/out"
+      [[ ! -e "$fixture/stopped" && ! -s "$LOG" ]]
+      grep -Fxq "allow_other = false" "$fixture/fod.ini"
+    done
     "${config[@]}" --allow-other --apply >"$TMP/out"
     grep -Fxq 'allow_other = true' "$fixture/fod.ini"
     grep -Fxq '      FOD_ALLOW_OTHER: "true"' "$fixture/compose.override.yaml"
