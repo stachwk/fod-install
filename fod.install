@@ -102,29 +102,6 @@ verify_client_stopped() {
   [[ "$layer" == bind ]] || fail "Client mount is not released: $layer"
 }
 
-mount_state() {
-  awk -v p="$path" -v fs="$fs" '
-    $5==p {
-      n++
-      for(i=7;i<=NF;i++) if($i=="-") {
-        if($(i+1)=="fuse" && $(i+2)==fs && $4=="/") {
-          group=""
-          for(j=7;j<i;j++) if($j~/^shared:[0-9]+$/) group=$j
-          if(++fuse==1) {dev=$3; peer=group}
-          else if(dev!=$3 || !group || peer!=group) foreign=1
-        }
-        else if($4==p && $(i+1)~/^(ext4|xfs)$/ && / shared:[0-9]+ /) bind++
-        break
-      }
-    }
-    $5!=p && (index($5,p"/")==1 || index($0," "fs" ")) {foreign=1}
-    END {
-      if(foreign || n!=bind+fuse || bind>1 || fuse>2 || (fuse==2 && bind!=1)) print "ambiguous"
-      else if(fuse) print "fuse"
-      else if(bind) print "bind"
-      else print "absent"
-    }' /proc/self/mountinfo
-}
 SYSTEMD_DIR="${FOD_INSTALL_SYSTEMD_DIR:-/etc/systemd/system}"
 LOCK_FILE="${FOD_INSTALL_LOCK_FILE:-/run/lock/fod.install.lock}"
 DRY_RUN=0
@@ -886,6 +863,29 @@ remove_orphaned_units() {
   info "UNINSTALL: PASS (orphaned units only)"
 }
 
+mount_state() {
+  awk -v p="$path" -v fs="$fs" '
+    $5==p {
+      n++
+      for(i=7;i<=NF;i++) if($i=="-") {
+        if($(i+1)=="fuse" && $(i+2)==fs && $4=="/") {
+          group=""
+          for(j=7;j<i;j++) if($j~/^shared:[0-9]+$/) group=$j
+          if(++fuse==1) {dev=$3; peer=group}
+          else if(dev!=$3 || !group || peer!=group) foreign=1
+        }
+        else if($4==p && $(i+1)~/^(ext4|xfs)$/ && / shared:[0-9]+ /) bind++
+        break
+      }
+    }
+    $5!=p && (index($5,p"/")==1 || index($0," "fs" ")) {foreign=1}
+    END {
+      if(foreign || n!=bind+fuse || bind>1 || fuse>2 || (fuse==2 && bind!=1)) print "ambiguous"
+      else if(fuse) print "fuse"
+      else if(bind) print "bind"
+      else print "absent"
+    }' /proc/self/mountinfo
+}
 
 verify_client_identity() {
   id="$(docker inspect --type container -f '{{.Id}}' "$name")" || fail "Client container is missing"
@@ -978,7 +978,7 @@ configure_client() {
     # SIGTERM bez wymuszonego SIGKILL. Poczekaj na zwolnienie montowania przez FUSE.
     stop_legacy_client
     systemctl stop "$client_unit" || fail "Cannot stop client unit"
-    verify_client_stopped
+    verify_client_unit_stopped
   fi
   exec 9<"$lock" && flock -n 9 || fail "Client session is still locked"
   [[ "$(mount_state)" == bind && -z "$(find "$path" -mindepth 1 -maxdepth 1 -print -quit || echo error)" ]] || fail "Expected empty shared bind after shutdown"
