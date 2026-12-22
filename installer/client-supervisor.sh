@@ -2,6 +2,8 @@
 # Punkt wejscia supervisora; instalacja systemd musi dostarczyc chroniony runtime.
 set -u
 set -o pipefail
+# Nie dziedzicz zgody na stan created z otoczenia.
+unset recovery_allow_created
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 fail() { printf 'FOD supervisor: %s\n' "$*" >&2; exit 2; }
 info() { printf 'FOD supervisor: %s\n' "$*"; }
