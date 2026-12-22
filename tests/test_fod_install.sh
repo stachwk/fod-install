@@ -208,10 +208,14 @@ case "$*" in
   *FragmentPath*) echo "$FOD_INSTALL_SYSTEMD_DIR/${!#}" ;;
   *NeedDaemonReload*) echo no ;;
   *"-p Restart "*) echo "${unit_restart:-no}" ;;
-  *ActiveState*) echo "${unit_state:-inactive}" ;;
+  *ActiveState*)
+    if [[ "${!#}" == fod-compose.service && -f "$fixture/unit-stopped" ]]; then echo inactive; else echo "${unit_state:-inactive}"; fi ;;
+  'stop fod-compose.service')
+    echo "$*" >> "$CALL_LOG"
+    [[ "${mock_stop_stuck:-no}" == yes ]] || touch "$fixture/unit-stopped" ;;
   'start fod-compose.service')
     echo "$*" >> "$CALL_LOG"
-    rm -f "$fixture/stopped"
+    rm -f "$fixture/stopped" "$fixture/unit-stopped"
     echo "2 1 0:7 / ${fixture%/*}/demo rw shared:2 - fuse fod:demo:0123456789abcdef rw" >> "${fixture%/*}/mountinfo" ;;
   show*) ;;
   *) echo "$*" >> "$CALL_LOG" ;;
