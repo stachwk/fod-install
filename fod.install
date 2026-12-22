@@ -504,7 +504,7 @@ if [[ "$component" == pg ]]; then
   }
 
   # Wznow tylko pierwszy start. Uzyj stalego ID, aby nie uruchomic innego kontenera o tej samej nazwie.
-  if [[ "$ACTION" == init ]] || { (( APPLY && START )) && grep -Fxq "$PG_CONTAINER" <<<"$names"; }; then
+  if [[ "$ACTION" == init ]] || { { (( ! APPLY || START )); } && grep -Fxq "$PG_CONTAINER" <<<"$names" && [[ -f "$TARGET/.env" ]]; }; then
     pg_id="$(docker inspect --type container -f '{{.Id}}' "$PG_CONTAINER")" || fail "Cannot identify PostgreSQL container"
     [[ "$pg_id" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid PostgreSQL container ID"
     net_id="$(docker network inspect -f '{{.Id}}' "$NETWORK")" || fail "Cannot verify PostgreSQL network"
@@ -520,6 +520,7 @@ if [[ "$component" == pg ]]; then
     if [[ "$ACTION" == init ]]; then expected_state=running; fi
     if (( REPAIR_PG )); then expected_state=exited; fi
     if [[ "$ACTION" == install && ( "$stored_mode" == master || "$stored_mode" == slave ) && "$pg_state" == exited ]]; then expected_state=exited; fi
+    if [[ "$ACTION" == install && "$pg_state" == running ]] && (( ! REPAIR_PG )); then expected_state=running; fi
     [[ "$pg_state" == "$expected_state" ]] || fail "$PG_CONTAINER: state=$pg_state, expected $expected_state"
     [[ "$actual_image" == "$pg_image" ]] || fail "PostgreSQL image differs from the pinned image: $actual_image"
     [[ "$network_mode" == "$net_id" || "$network_mode" == "$NETWORK" ]] ||
@@ -575,6 +576,15 @@ if [[ "$component" == pg ]]; then
       init_pg_schema
       exit 0
     fi
+    # Istniejaca instalacja: nie tworz ponownie sieci ani kontenera.
+    if (( ! APPLY )); then
+      info "Existing PostgreSQL installation: state=$pg_state. No changes made."
+      exit 0
+    fi
+    if [[ "$pg_state" == running ]]; then
+      info "PostgreSQL container is already running. No changes made."
+      exit 0
+    fi
     first_entry="$(find "$TARGET/data" -mindepth 1 -print -quit)" || fail "Cannot inspect PostgreSQL data directory"
     if [[ "$stored_mode" == slave ]]; then
       [[ -f "$TARGET/data/18/docker/PG_VERSION" && -f "$TARGET/data/18/docker/standby.signal" ]] ||
@@ -583,7 +593,8 @@ if [[ "$component" == pg ]]; then
       [[ -z "$first_entry" || "$REPAIR_PG" == 1 || ( "$stored_mode" == master && -f "$TARGET/data/18/docker/PG_VERSION" ) ]] ||
         fail "PostgreSQL data directory is not empty"
     fi
-    if [[ "$stored_mode" != slave ]]; then prepare_pg_data; fi
+    # Nie przygotowuj pustego katalogu dla zainicjalizowanego mastera.
+    if [[ "$stored_mode" != slave ]] && { [[ "$stored_mode" != master || ! -f "$TARGET/data/18/docker/PG_VERSION" ]] || (( REPAIR_PG )); }; then prepare_pg_data; fi
     info "Starting the previously created PostgreSQL container $PG_CONTAINER"
     start_pg
   fi

@@ -535,6 +535,69 @@ MOCK
     grep -Fxq start "$LOG"
     if grep -Eq '^(create|pull|rm)$' "$LOG"; then exit 1; fi
     cmp "$TMP/pg-before" "$pg_fixture/.env"
+    # Istniejacy uruchomiony kontener: plan i start nie zmieniaja stanu.
+    : > "$LOG"
+    pg_state=running "$ROOT/fod.install" install pg --target "$pg_fixture" --dry-run >"$TMP/out"
+    grep -Fq 'state=running. No changes made.' "$TMP/out"
+    pg_state=running "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"
+    grep -Fq 'already running' "$TMP/out"
+    if grep -Eq '^(create|pull|rm|run|start)
+    : > "$LOG"
+    mock_network=fod-pg-network pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"
+    grep -Fxq start "$LOG"
+    : > "$LOG"
+    if mock_network=other pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out" 2>&1; then exit 1; fi
+    grep -Fq 'network mismatch' "$TMP/out"
+    if pg_state=exited "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"; then exit 1; fi
+    if pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --pg-user other --apply --start >"$TMP/out"; then exit 1; fi
+    if grep -Fxq start "$LOG"; then exit 1; fi
+    mkdir -p "$pg_fixture/data/18/docker"
+    repair=(install pg --target "$pg_fixture" --apply --start --repair-permissions)
+    pg_state=exited "$ROOT/fod.install" "${repair[@]}" >"$TMP/out"
+    grep -Fxq start "$LOG"
+    : > "$LOG"
+    touch "$pg_fixture/data/18/docker/PG_VERSION"
+    if pg_state=exited "$ROOT/fod.install" "${repair[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+    if grep -Fxq start "$LOG"; then exit 1; fi
+    cmp "$TMP/pg-before" "$pg_fixture/.env"
+    # Inicjalizacja jest jawna i jednorazowa. Sprawdz brak zmian przy ponowieniu.
+    export pg_state=running
+    init=(init pg --target "$pg_fixture")
+    : > "$LOG"
+    db_state=EMPTY "$ROOT/fod.install" "${init[@]}" --dry-run >"$TMP/out"
+    if db_state=NONEMPTY "$ROOT/fod.install" "${init[@]}" >"$TMP/out" 2>&1; then exit 1; fi
+    [[ ! -e "$pg_fixture/schema-admin.password" ]]
+    db_state=EMPTY "$ROOT/fod.install" "${init[@]}" >"$TMP/out"
+    grep -Fq 'INIT: PASS' "$TMP/out"
+    [[ "$(stat -c %a "$pg_fixture/schema-admin.password")" == 600 ]]
+    cp "$pg_fixture/schema-admin.password" "$TMP/admin-before"
+    db_state=EXISTING "$ROOT/fod.install" "${init[@]}" >"$TMP/out"
+    cmp "$TMP/admin-before" "$pg_fixture/schema-admin.password"
+    [[ "$(grep -Fxc run "$LOG")" == 1 ]]
+    cmp "$TMP/pg-before" "$pg_fixture/.env"
+  )
+  cat > "$BIN/docker" <<'MOCK'
+#!/bin/bash
+case "$*" in
+  ps*) echo fod-pg-primary-1 ;;
+  *'.Id'*) printf '%064d\n' 1 ;;
+  *'{{range .Mounts}}{{.Type}}'*) echo "/fod-pg-primary-1|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|bind|${fixture%/*}/pg/data|/var/lib/postgresql;" ;;
+  *'.Config.Image'*) echo "/fod-pg-primary-1|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|1|bind|${fixture%/*}/pg/data|/var/lib/postgresql" ;;
+  *State.Status*) echo "$mock_state" ;;
+  'rm '*) echo "$*" >> "$CALL_LOG" ;;
+  *) exit 99 ;;
+esac
+MOCK
+  : > "$LOG"
+  if mock_state=running PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall pg --target "$TMP/pg" --apply >"$TMP/out" 2>&1; then exit 1; fi
+  [[ ! -s "$LOG" ]]
+  mock_state=exited PATH="$BIN:$PATH" "$ROOT/fod.install" uninstall pg --target "$TMP/pg" --apply >"$TMP/out"
+  grep -Fxq "rm $(printf '%064d' 1)" "$LOG"
+  [[ -d "$TMP/pg/data" && -f "$TMP/pg/.env" ]]
+fi
+echo 'OK fod-install-independent'
+ "$LOG"; then exit 1; fi
+    cmp "$TMP/pg-before" "$pg_fixture/.env"
     # Ten sam kontener z nazwa sieci zamiast jej ID.
     : > "$LOG"
     mock_network=fod-pg-network pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"
