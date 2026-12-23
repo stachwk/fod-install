@@ -20,7 +20,7 @@ Usage:
   fod.install install client [--mode readwrite|readonly|docker] [--version X.Y.Z]
       [--target DIR] [--mount-dir DIR] [--in-place]
       [--pg-container NAME] [--pg-host HOST] [--pg-port PORT] [--pg-user USER]
-      [--pg-database NAME] [--pg-schema NAME] [--network NAME]
+      [--pg-database NAME] [--pg-schema NAME] [--network NAME] [--pg-password-file FILE]
       [--allow-other] [--apply] [--start] [--docs-dir DIR]
   fod.install configure client (--allow-other | --no-allow-other) [--target DIR] [--dry-run | --apply]
   fod.install uninstall [client|fod] [--stop] [--target DIR] [--mount-dir DIR] [--dry-run | --apply]
@@ -36,7 +36,7 @@ install pg creates a new PostgreSQL 18.7 server (32 KiB) in /opt/fod-pg. It defa
 --apply creates the container. Add --start to start it. This command does not initialize an FOD schema.
 --repair-permissions retries a stopped, failed first start with empty PostgreSQL directories only.
 install client requires an existing FOD database. Client version 3.5.28 is the default. Version 3.5.27 is also available.
-Remote install client --apply requires --pg-container for local credentials and --pg-host for the remote server.
+Remote client installs use --pg-host with either --pg-password-file or --pg-container.
 uninstall --apply removes the stopped client container and its systemd units.
 --stop first sends SIGTERM to the client.
 uninstall pg --apply removes only a stopped container created by install pg. Data and network are preserved.
@@ -72,6 +72,7 @@ START=0
 REPAIR_PG=0
 ACTION=install
 PG_HOST=
+PG_PASSWORD_FILE=
 explicit_container=0
 TARGET_EXPLICIT=0
 PG_MODE=standalone
@@ -142,7 +143,7 @@ while (($#)); do
   fi
   case "$1" in
     install|uninstall|status) fail "Subcommand must appear once at the beginning" ;;
-    --mode|--primary-container|--primary-host|--primary-port|--primary-target|--replication-env-file|--publish-port|--bind-address|--version|--target|--mount-dir|--docs-dir|--pg-host|--pg-port|--pg-user|--pg-container|--pg-database|--pg-schema|--network)
+    --mode|--primary-container|--primary-host|--primary-port|--primary-target|--replication-env-file|--publish-port|--bind-address|--version|--target|--mount-dir|--docs-dir|--pg-host|--pg-port|--pg-user|--pg-container|--pg-database|--pg-schema|--network|--pg-password-file)
       (($# >= 2)) && [[ -n "$2" && "$2" != --* && "$2" != -h ]] || fail "Missing value for $1"
       case "$1" in
         --mode)
@@ -156,6 +157,7 @@ while (($#)); do
         --mount-dir) explicit_mount=1; MOUNT=$2 ;; --docs-dir) DOCS_DIR=$2 ;;
         --pg-host) PG_HOST=$2 ;; --pg-port) PG_PORT=$2 ;; --pg-user) PG_USER=$2 ;;
         --pg-container) explicit_container=1; PG_CONTAINER=$2 ;; --pg-database) PG_DATABASE=$2 ;;
+        --pg-password-file) PG_PASSWORD_FILE=$2 ;;
         --pg-schema) PG_SCHEMA=$2 ;; --network) NETWORK=$2; NETWORK_EXPLICIT=1 ;;
       esac
       shift 2 ;;
@@ -238,11 +240,17 @@ if [[ "$component" == pg && "$ACTION" == install ]]; then
       fi ;;
   esac
 fi
+if [[ -n "$PG_PASSWORD_FILE" ]]; then
+  [[ "$component" == client && "$ACTION" == install && "$IN_PLACE" == 0 && -n "$PG_HOST" ]] ||
+    fail "--pg-password-file requires a new install client with --pg-host"
+  (( ! explicit_container )) || fail "Choose either --pg-password-file or --pg-container"
+fi
 if [[ -n "$PG_HOST" ]]; then
   [[ "$PG_HOST" =~ ^[a-zA-Z0-9._:%-]+$ ]] || fail "Invalid PostgreSQL host"
   if (( APPLY )); then
-    [[ "$component" == client && "$ACTION" == install ]] && (( explicit_container )) ||
-      fail "Applying a remote PostgreSQL client requires --pg-container as a local credential source"
+    [[ "$component" == client && "$ACTION" == install ]] &&
+      { (( explicit_container )) || [[ -n "$PG_PASSWORD_FILE" ]]; } ||
+      fail "Applying a remote PostgreSQL client requires --pg-password-file or an explicit --pg-container"
   elif (( explicit_container )) && [[ "$component" != client || "$ACTION" != install ]]; then
     fail "Combining --pg-host with --pg-container is only available for install client"
   fi
@@ -1106,6 +1114,17 @@ if (( ! IN_PLACE )) && [[ -e "$TARGET" || -L "$TARGET" ]]; then
 fi
 (( ! APPLY || EUID == 0 )) || fail "--apply requires root (uruchom przez sudo)"
 
+if [[ -n "$PG_PASSWORD_FILE" ]]; then
+  set +x
+  for cmd in python3 psql timeout; do
+    command -v "$cmd" >/dev/null 2>&1 || fail "Missing command: $cmd"
+  done
+  export -n app_password
+  app_password="$(python3 "$SCRIPT_DIR/installer/read-pg-password.py" "$PG_PASSWORD_FILE" 2>/dev/null)" ||
+    fail "Missing or unsafe PostgreSQL password file, or unsupported password format"
+  unset FOD_PG_PASSWORD
+fi
+
 TEMPLATE_ROOT="${DOCS_DIR:-$SCRIPT_DIR}/installer/templates/docker/$VERSION"
 verify_template() {
   local root=$1 actual key file pair
@@ -1161,6 +1180,9 @@ if (( IN_PLACE )); then
   key="$(printf '%s\0%s\0%s\0%s' "$PROJECT" "${PG_HOST:-$PG_CONTAINER}" "$PG_PORT" "$PG_DATABASE" | sha256sum | cut -c1-16)"
 else
   canonical_target="$(realpath -m -- "$TARGET")" || fail "Cannot resolve installation path"
+  if [[ -n "$PG_PASSWORD_FILE" && "$canonical_target" != "$TARGET" ]]; then
+    fail "Installation path must not use symlinks or noncanonical components"
+  fi
   key="$(printf '%s\0' "$canonical_target" "$NETWORK" "${PG_HOST:-$PG_CONTAINER}" "$PG_PORT" "$PG_DATABASE" "$PG_SCHEMA" | sha256sum | cut -c1-16)" || fail "Cannot determine FOD session"
   if (( ! explicit_mount )); then
     MOUNT="$MOUNT/$PROJECT/$key"
@@ -1252,28 +1274,40 @@ IMAGE_REF="ghcr.io/stachwk/fod-client@${IMAGE_DIGEST}"
 # runs schema migrations.
 run_sql() {
   local db=$1 sql=$2
-  if [[ -n "$PG_HOST" ]]; then
+  if [[ -n "$PG_PASSWORD_FILE" ]]; then
+    (
+      # Usun odziedziczone ustawienia libpq, w tym alternatywne adresy i uslugi.
+      for name in "${!PG@}"; do export -n "$name"; done
+      PGPASSWORD="$app_password" PGPASSFILE=/dev/null PGCONNECT_TIMEOUT=5 \
+        PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=5000' \
+        timeout --kill-after=1s 12s psql -X -w -v ON_ERROR_STOP=1 \
+          -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$db" -Atqc "$sql"
+    )
+  elif [[ -n "$PG_HOST" ]]; then
     docker exec -e FOD_PROBE_SQL="$sql" -e FOD_PROBE_DB="$db" \
       -e FOD_PROBE_HOST="$PG_HOST" -e FOD_PROBE_PORT="$PG_PORT" -e FOD_PROBE_USER="$PG_USER" "$PG_CONTAINER" sh -c '
+        PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=5000" \
         PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=5 psql -X -w -v ON_ERROR_STOP=1 \
           -h "$FOD_PROBE_HOST" -p "$FOD_PROBE_PORT" -U "$FOD_PROBE_USER" \
           -d "$FOD_PROBE_DB" -Atqc "$FOD_PROBE_SQL"
       '
   else
     docker exec -e FOD_PROBE_SQL="$sql" -e FOD_PROBE_DB="$db" "$PG_CONTAINER" sh -c '
-      printf "%s\n" "$FOD_PROBE_SQL" | PGPASSWORD="$POSTGRES_PASSWORD" psql -X -w -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$FOD_PROBE_DB" -Atqf -
+      printf "%s\n" "$FOD_PROBE_SQL" | PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=5000" PGPASSWORD="$POSTGRES_PASSWORD" psql -X -w -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$FOD_PROBE_DB" -Atqf -
     '
   fi
 }
-if (( APPLY )); then
+if (( APPLY )) && [[ -z "$PG_PASSWORD_FILE" ]]; then
   [[ "$(docker inspect -f '{{.State.Running}}' "$PG_CONTAINER" 2>/dev/null || true)" == true ]] || fail "PostgreSQL container $PG_CONTAINER is not running. The client requires a running server with an initialized FOD schema."
   db_health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$PG_CONTAINER" 2>/dev/null || true)"
   [[ "$db_health" == healthy || "$db_health" == none ]] || fail "PostgreSQL container is not healthy: $db_health"
 fi
 if (( APPLY )); then
-  db_result="$(run_sql postgres "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_database WHERE datname='$PG_DATABASE') THEN 'EXISTS' ELSE 'ABSENT' END" 2>/dev/null)" || db_result=UNKNOWN
+  db_result="$(run_sql postgres "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_database WHERE datname='$PG_DATABASE') THEN 'EXISTS' ELSE 'ABSENT' END" 2>/dev/null)" ||
+    fail "PostgreSQL connection, authentication or database lookup failed"
   [[ "$db_result" == EXISTS ]] || fail "PostgreSQL database preflight is $db_result; expected existing database $PG_DATABASE"
-  schema_result="$(run_sql "$PG_DATABASE" "SELECT schema_number::text || '|' || minimum_client_version || '|' || upgrade_in_progress::text FROM \"$PG_SCHEMA\".schema_version" 2>/dev/null)" || schema_result=UNKNOWN
+  schema_result="$(run_sql "$PG_DATABASE" "SELECT schema_number::text || '|' || minimum_client_version || '|' || upgrade_in_progress::text FROM \"$PG_SCHEMA\".schema_version" 2>/dev/null)" ||
+    fail "FOD schema query failed"
   [[ "$schema_result" =~ ^([0-9]+)\|([0-9]+\.[0-9]+\.[0-9]+)\|(true|false)$ ]] || fail "FOD schema is unknown or ambiguous"
   schema_number=${BASH_REMATCH[1]}; minimum_version=${BASH_REMATCH[2]}; upgrading=${BASH_REMATCH[3]}
   [[ "$schema_number" == 44 && "$upgrading" == false ]] || fail "Incompatible FOD schema: number=$schema_number upgrade_in_progress=$upgrading"
@@ -1282,7 +1316,7 @@ if (( APPLY )); then
 fi
 
 if (( APPLY )); then
-  [[ "$(docker network inspect -f '{{.Name}}' "$NETWORK" 2>/dev/null || true)" == "$NETWORK" ]] || fail "Docker PostgreSQL network is missing: $NETWORK"
+  [[ "$(docker network inspect -f '{{.Name}}' "$NETWORK" 2>/dev/null || true)" == "$NETWORK" ]] || fail "Docker client network is missing: $NETWORK"
 fi
 if (( IN_PLACE )); then
   old_state="$(docker inspect -f '{{.State.Status}}' fod-client 2>/dev/null || true)"
@@ -1319,6 +1353,48 @@ start_client() {
   }
   info "START: PASS (container=$CONTAINER_NAME health=healthy mount=$MOUNT)"
 }
+
+check_remote_parents() {
+  local directory="$(dirname -- "$1")" owner permissions child_exists=0
+  while [[ "$directory" != / ]]; do
+    if [[ -e "$directory" || -L "$directory" ]]; then
+      [[ -d "$directory" && ! -L "$directory" ]] || fail "Unsafe installation parent: $directory"
+      read -r owner permissions < <(stat -c '%u %a' -- "$directory") ||
+        fail "Cannot inspect installation parent: $directory"
+      [[ "$owner" == 0 && "$permissions" =~ ^[0-7]{3,4}$ ]] ||
+        fail "Unsafe installation parent: $directory"
+      (( (8#$permissions & 022) == 0 || (child_exists && (8#$permissions & 01000)) )) ||
+        fail "Writable installation parent: $directory"
+      child_exists=1
+    fi
+    directory="$(dirname -- "$directory")"
+  done
+}
+
+check_install_destinations() {
+  if [[ -n "$PG_PASSWORD_FILE" ]]; then
+    check_remote_parents "$TARGET"
+    check_remote_parents "$MOUNT"
+  fi
+  [[ ! -e "$unit" && ! -L "$unit" && ! -e "$propagation" && ! -L "$propagation" ]] || fail "FOD systemd units for this target already exist. Refusing to overwrite them"
+  if [[ -f "$SYSTEMD_DIR/fod-compose.service" ]] &&
+     grep -Fxq "WorkingDirectory=$TARGET" "$SYSTEMD_DIR/fod-compose.service"; then
+    fail "Legacy FOD systemd units already belong to this target. Refusing to overwrite them"
+  fi
+
+  # Refuse any existing mount layer at the selected target. A managed host bind
+  # underlay may be prepared only on a fresh directory; never reuse an FUSE path.
+  if findmnt -rn -M "$MOUNT" >/dev/null 2>&1; then
+    mount_rows="$(findmnt -rn -M "$MOUNT" -o TARGET,FSTYPE,SOURCE 2>/dev/null || true)"
+    [[ "$mount_rows" == "$MOUNT ext4 "* || "$mount_rows" == "$MOUNT xfs "* ]] || fail "Mountpoint has an existing or ambiguous layer: $MOUNT"
+    fail "Mountpoint is already mounted. A safe restart cannot replace it: $MOUNT"
+  fi
+
+  if (( ! IN_PLACE )); then check_fresh_mount; fi
+}
+if [[ -n "$PG_PASSWORD_FILE" ]]; then
+  check_install_destinations
+fi
 
 # Applying is serialized separately from FOD's session lock. The FOD lock is
 # acquired by the frontend itself and must not be held across docker compose up.
@@ -1357,21 +1433,7 @@ if (( IN_PLACE )) && [[ -e "$OVERRIDE" ]]; then
 fi
 [[ ! -e "$MOUNT" && ! -L "$MOUNT" ]] || fail "Mountpoint appeared concurrently. Refusing to overwrite it"
 
-[[ ! -e "$unit" && ! -L "$unit" && ! -e "$propagation" && ! -L "$propagation" ]] || fail "FOD systemd units for this target already exist. Refusing to overwrite them"
-if [[ -f "$SYSTEMD_DIR/fod-compose.service" ]] &&
-   grep -Fxq "WorkingDirectory=$TARGET" "$SYSTEMD_DIR/fod-compose.service"; then
-  fail "Legacy FOD systemd units already belong to this target. Refusing to overwrite them"
-fi
-
-# Refuse any existing mount layer at the selected target. A managed host bind
-# underlay may be prepared only on a fresh directory; never reuse an FUSE path.
-if findmnt -rn -M "$MOUNT" >/dev/null 2>&1; then
-  mount_rows="$(findmnt -rn -M "$MOUNT" -o TARGET,FSTYPE,SOURCE 2>/dev/null || true)"
-  [[ "$mount_rows" == "$MOUNT ext4 "* || "$mount_rows" == "$MOUNT xfs "* ]] || fail "Mountpoint has an existing or ambiguous layer: $MOUNT"
-  fail "Mountpoint is already mounted. A safe restart cannot replace it: $MOUNT"
-fi
-
-if (( ! IN_PLACE )); then check_fresh_mount; fi
+check_install_destinations
 # Create the mount underlay first; no FUSE mount or user data is removed.
 install -d -o root -g root -m 0755 "$MOUNT" || fail "Cannot create mountpoint"
 if ! mountpoint -q "$MOUNT"; then
@@ -1385,13 +1447,25 @@ if (( ! IN_PLACE )); then
   cp -a "$TEMPLATE_ROOT/compose.yaml" "$staging/compose.yaml"
   cp -a "$TEMPLATE_ROOT/fod.ini.example" "$staging/fod.ini"
   install -m 0600 /dev/null "$staging/.env"
-  app_password="$(docker exec "$PG_CONTAINER" sh -c 'printf %s "$POSTGRES_PASSWORD"' 2>/dev/null)" || fail "Cannot read the password from the PostgreSQL container"
-  [[ -n "$app_password" && "$app_password" != *$'\n'* ]] || fail "PostgreSQL password is empty or invalid"
+  if [[ -z "$PG_PASSWORD_FILE" ]]; then
+    app_password="$(docker exec "$PG_CONTAINER" sh -c 'printf %s "$POSTGRES_PASSWORD"' 2>/dev/null)" || fail "Cannot read the password from the PostgreSQL container"
+    [[ -n "$app_password" && "$app_password" != *$'\n'* ]] || fail "PostgreSQL password is empty or invalid"
+  fi
   printf '[database]\nhost = %s\nport = %s\ndbname = %s\nuser = %s\n\n[fod]\nenv_first_than_ini = true\nrole = auto\npg_endpoint_routing_enabled = false\npg_runtime_failover_enabled = false\npg_replica_read_routing_enabled = false\nforce_read_only = %s\nallow_other = %s\n' \
     "${PG_HOST:-primary}" "$PG_PORT" "$PG_DATABASE" "$PG_USER" "$READ_ONLY" "${ACCESS:-false}" > "$staging/fod.ini"
-  escaped_password=${app_password//\\/\\\\}; escaped_password=${escaped_password//\'/\\\'}
-  printf "FOD_CLIENT_IMAGE=%s\nFOD_CONTAINER_NAME=%s\nFOD_DOCKER_NETWORK=%s\nFOD_PG_HOST=%s\nFOD_PG_PORT=%s\nFOD_PG_DATABASE=%s\nFOD_PG_USER=%s\nFOD_PG_PASSWORD='%s'\nFOD_MOUNT_DIR=%s\nFOD_FUSE_FSNAME=%s\n" \
-    "$IMAGE_REF" "$CONTAINER_NAME" "$NETWORK" "${PG_HOST:-primary}" "$PG_PORT" "$PG_DATABASE" "$PG_USER" "$escaped_password" "$MOUNT" "$FSNAME" > "$staging/.env"
+  escaped_password=${app_password//\\/\\\\}
+  if [[ -n "$PG_PASSWORD_FILE" ]]; then
+    # Cytowanie dla parsera dotenv Compose.
+    escaped_password=${escaped_password//\"/\\\"}
+    escaped_password=${escaped_password//\$/\$\$}
+    printf -v password_value '"%s"' "$escaped_password"
+  else
+    escaped_password=${escaped_password//\'/\\\'}
+    printf -v password_value "'%s'" "$escaped_password"
+  fi
+  printf "FOD_CLIENT_IMAGE=%s\nFOD_CONTAINER_NAME=%s\nFOD_DOCKER_NETWORK=%s\nFOD_PG_HOST=%s\nFOD_PG_PORT=%s\nFOD_PG_DATABASE=%s\nFOD_PG_USER=%s\nFOD_PG_PASSWORD=%s\nFOD_MOUNT_DIR=%s\nFOD_FUSE_FSNAME=%s\n" \
+    "$IMAGE_REF" "$CONTAINER_NAME" "$NETWORK" "${PG_HOST:-primary}" "$PG_PORT" "$PG_DATABASE" "$PG_USER" "$password_value" "$MOUNT" "$FSNAME" > "$staging/.env"
+  unset app_password escaped_password password_value
   chmod 0600 "$staging/.env" "$staging/fod.ini"
   OVERRIDE="$staging/compose.override.yaml"
   FOD_INI="$TARGET_FINAL/fod.ini"
@@ -1460,7 +1534,7 @@ if (( ! IN_PLACE )); then
   LOCK_BIND="$TARGET/fod-mount-session.lock"
 fi
 
-if ! docker compose --env-file "$ENV_FILE" -p "$PROJECT" -f "$BASE_COMPOSE" -f "$OVERRIDE" config --quiet; then
+if ! docker compose --env-file "$ENV_FILE" -p "$PROJECT" -f "$BASE_COMPOSE" -f "$OVERRIDE" config --quiet >/dev/null 2>&1; then
   fail "Generated Docker Compose configuration is invalid"
 fi
 
@@ -1492,6 +1566,10 @@ if [[ -e "$supervisor" ]]; then
 else
   install -o root -g root -m 0755 "$SCRIPT_DIR/installer/client-wait.sh" "$supervisor" || fail "Cannot install client supervisor"
 fi
+pg_start_check=
+if [[ -z "$PG_PASSWORD_FILE" ]]; then
+  pg_start_check="ExecStartPre=/bin/sh -c 'for i in \$(seq 1 60); do /usr/bin/docker inspect -f \"{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}\" ${PG_CONTAINER} 2>/dev/null | /usr/bin/grep -Eq \"^(healthy|running)$\" && exit 0; /bin/sleep 2; done; exit 1'"$'\n'
+fi
 cat > "$unit" <<EOF_FOD_UNIT
 [Unit]
 Description=FOD Docker client ${VERSION}
@@ -1502,8 +1580,7 @@ After=docker.service ${mount_unit}
 Type=exec
 Restart=no
 WorkingDirectory=${TARGET}
-ExecStartPre=/bin/sh -c 'for i in \$(seq 1 60); do /usr/bin/docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" ${PG_CONTAINER} 2>/dev/null | /usr/bin/grep -Eq "^(healthy|running)$" && exit 0; /bin/sleep 2; done; exit 1'
-ExecStartPre=/usr/bin/docker compose ${COMPOSE_ARGS} up -d --no-deps fod
+${pg_start_check}ExecStartPre=/usr/bin/docker compose ${COMPOSE_ARGS} up -d --no-deps fod
 ExecStart=/usr/local/libexec/fod/client-wait-v1.sh ${CONTAINER_NAME} ${TARGET} ${PROJECT} ${MOUNT} ${FSNAME}
 ExecStop=/usr/bin/docker compose ${COMPOSE_ARGS} stop -t -1 fod
 TimeoutStartSec=150
