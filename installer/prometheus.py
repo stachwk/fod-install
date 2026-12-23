@@ -15,9 +15,10 @@ import sys
 import time
 import urllib.request
 
-EXPORTER_REVISION = "0c2b384dc1693482495238f89de8107897c6335e"
+EXPORTER_VERSION = "0.1.0"
+EXPORTER_REVISION = "3b15acdf1a258ffa6d0cac386ce2632d21f99fd3"
 EXPORTER_HASHES = {
-    "exporter.py": "147872b52b0104f9bb1446977e1c323528d304d2c243a39fb56ea7a29f658d43",
+    "exporter.py": "9439e8c309f4b6930617703d02cf73b6aa99bdbe958087756121d68bdd3459ed",
     "pg_exporter.py": "6aeabe87227da6ef90e9538afc9d723cb0dcfcc1f482783d78c94b93490cdde8",
 }
 
@@ -191,7 +192,7 @@ def main(argv=None):
             for index, (name, command) in enumerate(zip(names, commands)):
                 with (units_dir / name).open('x') as out:
                     out.write(service(args.run_user, target, command, index < 2, index == 2))
-            write('installation.json', json.dumps({'units': names, 'ports': ports, 'source': str(source) if source else EXPORTER_REVISION}))
+            write('installation.json', json.dumps({'units': names, 'ports': ports, 'source': str(source) if source else EXPORTER_REVISION, 'exporter_version': None if source else EXPORTER_VERSION}))
         finally:
             for sock in sockets:
                 sock.close()

@@ -32,12 +32,9 @@ The service account must be able to execute `fod-monitor` and `psql` and read an
 
 The exporter scripts are downloaded without GitHub authentication from public
 [stachwk/fod-prometheus](https://github.com/stachwk/fod-prometheus), pinned to commit
-`0c2b384dc1693482495238f89de8107897c6335e` and checked against bundled SHA-256 values.
-The source identifies itself as prototype 0.1.0, and strictly accepts monitor and session version 3.5.22.
-FOD 3.5.27/3.5.28/3.5.38 sessions are rejected by this pinned exporter.
-Monitoring those versions requires a separately validated compatible exporter release
-or an explicitly supplied compatible checkout. Installing this stack alone does not
-add support for newer FOD sessions.
+`3b15acdf1a258ffa6d0cac386ce2632d21f99fd3` (release `v0.1.0`) and checked against bundled SHA-256 values.
+The release accepts FOD monitor and session versions 3.5.22 through 3.5.38,
+subject to the documented JSON contracts. See the [compatibility guide](https://github.com/stachwk/fod-prometheus/blob/v0.1.0/docs/compatibility.md).
 Public repository availability does not establish production qualification.
 For offline installation, `--source-dir /path/to/fod-prometheus` copies trusted local scripts instead.
 That explicit override does not enforce the pinned source checksums.
@@ -69,18 +66,18 @@ cat > pg.json <<'JSON'
 {"command": ["/usr/bin/psql"], "interval_seconds": 10, "timeout_seconds": 5}
 JSON
 cat > monitor.env <<'ENV'
-FOD_MONITOR_DSN="host=primary.example.net port=15432 dbname=foddbname user=fod_observer sslmode=verify-full options='-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=1000'"
+FOD_MONITOR_DSN="host=primary.example.net port=15432 dbname=foddbname user=fod_monitor_login sslmode=verify-full options='-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=1000'"
 PGHOST=primary.example.net
 PGPORT=15432
 PGDATABASE=foddbname
-PGUSER=fod_observer
+PGUSER=fod_monitor_login
 PGSSLMODE=verify-full
 PGSSLROOTCERT=/etc/fod-monitoring/ca.crt
 PGCONNECT_TIMEOUT=3
 PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=1000"
 ENV
 cat > monitor.pgpass <<'PASS'
-primary.example.net:15432:foddbname:fod_observer:REPLACE_WITH_PASSWORD
+primary.example.net:15432:foddbname:fod_monitor_login:REPLACE_WITH_PASSWORD
 PASS
 chmod 0600 monitor.env monitor.pgpass
 ```
@@ -156,7 +153,39 @@ It removes its own units and temporary data afterwards. Synthetic inputs do not 
 production grants, TLS, or telemetry from a live FOD mount. The supplied source checkout
 is used only for the test fixtures. No FOD client or PostgreSQL service is stopped.
 
-## Compatibility results, 2026-12-20
+## Release v0.1.0 validation, 2026-12-22 to 2026-12-23
+
+The pinned release was validated on Linux amd64 with systemd, Prometheus
+2.53.3, native fod-monitor 3.5.22, a live read-only FOD 3.5.28 client,
+and PostgreSQL 18.7 (32 KiB data pages, 8 KiB WAL pages, 16 MiB WAL segments).
+
+- Public download and both SHA-256 checks passed; scripts matched the local release.
+- Exporter unit tests: 40 passed. Installer monitoring regression: 10 passed.
+- Isolated integration: three scrape targets, fresh synthetic telemetry,
+  an 8 MiB counter delta and 32 KiB PostgreSQL geometry passed.
+- Live integration: restricted non-superuser login, explicit FOD_MONITOR_DSN
+  and libpq PGHOST/PGPORT settings, three active systemd services and three
+  healthy scrape targets. Both collectors reported up=1.
+- PromQL confirmed live RO telemetry age of 2 seconds, five FOD samples
+  and six PostgreSQL samples in one minute, and zero discontinuities.
+- Cleanup removed the three test units and temporary installation, freed
+  the test ports, and preserved PostgreSQL and RO client start timestamps.
+
+The monitoring host, FOD clients and PostgreSQL may reside on different
+machines. Do not infer the database endpoint from the monitoring host or
+assume localhost. FOD_MONITOR_DSN selects the FOD monitor connection;
+standard libpq environment variables configure the separate PG collector.
+
+A transient DNS failure initially blocked the public download; the retry
+passed. The live test used a published TCP endpoint on the same physical
+host, not a separate monitoring machine. Live RW workload counter deltas,
+remote TLS qualification and physical multi-host monitoring remain outside
+this final integration test. Client recovery after suspend is a separate
+stabilization task. These results do not establish production qualification.
+
+## Historical compatibility results, 2026-12-20 (previous pin)
+
+These results describe the superseded `0c2b384` revision, not the current release.
 
 The pinned exporter was checked against real monitor responses from the existing
 PostgreSQL 18.7 server with 32768-byte pages, using read-only connection options.

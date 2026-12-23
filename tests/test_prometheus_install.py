@@ -94,6 +94,7 @@ class MonitoringInstallTests(unittest.TestCase):
             http.return_value.__enter__.return_value.status = 200
             installer.main(self.args + ['--apply', '--start'])
         names = json.loads((self.target / 'installation.json').read_text())['units']
+        self.assertIsNone(json.loads((self.target / 'installation.json').read_text())['exporter_version'])
         self.assertEqual(len(names), 3)
         self.assertEqual(run.call_args_list[1].args[0], ['systemctl', 'enable', '--now', *names])
         self.assertEqual((self.target / 'monitor.pgpass').stat().st_mode & 0o777, 0o600)

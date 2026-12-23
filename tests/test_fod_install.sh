@@ -208,10 +208,14 @@ case "$*" in
   *FragmentPath*) echo "$FOD_INSTALL_SYSTEMD_DIR/${!#}" ;;
   *NeedDaemonReload*) echo no ;;
   *"-p Restart "*) echo "${unit_restart:-no}" ;;
-  *ActiveState*) echo "${unit_state:-inactive}" ;;
+  *ActiveState*)
+    if [[ "${!#}" == fod-compose.service && -f "$fixture/unit-stopped" ]]; then echo inactive; else echo "${unit_state:-inactive}"; fi ;;
+  'stop fod-compose.service')
+    echo "$*" >> "$CALL_LOG"
+    [[ "${mock_stop_stuck:-no}" == yes ]] || touch "$fixture/unit-stopped" ;;
   'start fod-compose.service')
     echo "$*" >> "$CALL_LOG"
-    rm -f "$fixture/stopped"
+    rm -f "$fixture/stopped" "$fixture/unit-stopped"
     echo "2 1 0:7 / ${fixture%/*}/demo rw shared:2 - fuse fod:demo:0123456789abcdef rw" >> "${fixture%/*}/mountinfo" ;;
   show*) ;;
   *) echo "$*" >> "$CALL_LOG" ;;
@@ -453,7 +457,12 @@ case "$1" in
     case "$*" in
       *'.Config.Env'*) cat "$pg_fixture/.env" ;;
       *'.State.Health.Status'*) echo healthy ;;
+      *'.HostConfig.PortBindings'*) echo '{}' ;;
       *'.HostConfig.NetworkMode'*)
+        if [[ "${mock_master:-no}" == yes ]]; then
+          printf '/fod-pg-primary-1|%s|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|%s|2|bind|%s/data|/var/lib/postgresqlbind|%s/master-init.sh|/docker-entrypoint-initdb.d/10-fod-replication.sh\n' "$pg_state" "$(printf '%064d' 1)" "$pg_fixture" "$pg_fixture"
+          exit 0
+        fi
         printf '/fod-pg-primary-1|%s|ghcr.io/stachwk/postgres-18-fod-32k@sha256:986b732e28d2c185e846e801730011a39600f66bb223aaf773c56e83f30aa0ec|%s|1|bind|%s/data|/var/lib/postgresql\n' "$pg_state" "${mock_network:-$(printf '%064d' 1)}" "$pg_fixture" ;;
       *) printf '%064d\n' 2 ;;
     esac ;;
@@ -525,6 +534,19 @@ MOCK
   [[ -f "$TMP/pg-slave-1/replica-entrypoint.sh" ]]
   grep -Fq -- '-c max_wal_senders=64' "$TMP/pg-slave-1/replica-entrypoint.sh"
   grep -Fq -- '-c max_replication_slots=32' "$TMP/pg-slave-1/replica-entrypoint.sh"
+  # Zainicjalizowany master: start bez przygotowania katalogu danych.
+  (
+    export occupied=fod-pg-primary-1 pg_fixture="$TMP/pg-master" PATH="$BIN:$PATH" mock_master=yes
+    mkdir -p "$pg_fixture/data/18/docker"
+    printf '18\n' > "$pg_fixture/data/18/docker/PG_VERSION"
+    cp "$pg_fixture/.env" "$TMP/master-before"
+    : > "$LOG"
+    pg_state=exited "$ROOT/fod.install" install pg --mode master --target "$pg_fixture" --apply --start >"$TMP/out"
+    grep -Fxq start "$LOG"
+    if grep -Eq '^(create|pull|rm|run)$' "$LOG"; then exit 1; fi
+    grep -Fxq 18 "$pg_fixture/data/18/docker/PG_VERSION"
+    cmp "$TMP/master-before" "$pg_fixture/.env"
+  )
   export test_pg_data="$TMP/pg/data"
   # Wznowienie korzysta z istniejacego kontenera i zachowuje dane logowania.
   (
@@ -534,6 +556,14 @@ MOCK
     pg_state=created "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"
     grep -Fxq start "$LOG"
     if grep -Eq '^(create|pull|rm)$' "$LOG"; then exit 1; fi
+    cmp "$TMP/pg-before" "$pg_fixture/.env"
+    # Istniejacy uruchomiony kontener: plan i start nie zmieniaja stanu.
+    : > "$LOG"
+    pg_state=running "$ROOT/fod.install" install pg --target "$pg_fixture" --dry-run >"$TMP/out"
+    grep -Fq 'state=running. No changes made.' "$TMP/out"
+    pg_state=running "$ROOT/fod.install" install pg --target "$pg_fixture" --apply --start >"$TMP/out"
+    grep -Fq 'already running' "$TMP/out"
+    if grep -Eq '^(create|pull|rm|run|start)$' "$LOG"; then exit 1; fi
     cmp "$TMP/pg-before" "$pg_fixture/.env"
     # Ten sam kontener z nazwa sieci zamiast jej ID.
     : > "$LOG"

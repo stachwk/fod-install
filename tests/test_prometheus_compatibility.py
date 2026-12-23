@@ -31,13 +31,21 @@ class CompatibilityTests(unittest.TestCase):
         self.assertIn('fod_collector_up 1\n', text)
         self.assertIn('fod_telemetry_up{slot="client"} 1\n', text)
 
-    def test_newer_monitor_is_rejected(self):
-        for version in ('3.5.27', '3.5.28', '3.5.38'):
+    def test_unsupported_monitor_is_rejected(self):
+        for version in ('3.5.21', '3.5.39', '3.6.0'):
             with self.subTest(version=version):
                 self.assertIn('fod_collector_up 0\n', self.render(version, version))
 
-    def test_old_monitor_does_not_enable_newer_clients(self):
+    def test_mixed_supported_versions(self):
         for version in ('3.5.27', '3.5.28', '3.5.38'):
+            with self.subTest(version=version):
+                for monitor, client in (('3.5.22', version), (version, '3.5.22'), (version, version)):
+                    text = self.render(monitor, client)
+                    self.assertIn('fod_collector_up 1\n', text)
+                    self.assertIn('fod_telemetry_up{slot="client"} 1\n', text)
+
+    def test_unsupported_clients_are_rejected(self):
+        for version in ('3.5.21', '3.5.39', '3.6.0'):
             with self.subTest(version=version):
                 text = self.render('3.5.22', version)
                 self.assertIn('fod_collector_up 1\n', text)
