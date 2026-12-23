@@ -17,3 +17,22 @@ access or shared filesystem paths across hosts. Validate remote connectivity
 and component independence where relevant. PostgreSQL remains the logical
 authority for shared filesystem correctness. Do not introduce new functionality
 solely to enforce this rule; apply it to the task at hand.
+
+## Explicit privilege boundary
+
+Do not embed `sudo` or other automatic privilege escalation in scripts.
+The operator grants required privileges at invocation (for example,
+`sudo ./fod.install`). Check required privileges before side effects and fail
+with a clear diagnostic if they are missing. Keep user-session and FUSE tests
+in the intended user's context. Remote authorization is independent of local
+privileges; never assume local root implies remote root. Prepare privileged
+test prerequisites externally (including sleep inhibitors), and verify them
+before testing. Do not weaken authorization policies to make tests pass.
+
+## Verification workflow
+
+Inspect repositories directly using available repository tools; do not delegate
+to Codex. Coordinate multi-host tests from one controller over SSH, with
+explicit endpoints and isolated test resources. Do not use `set -e` in
+commands intended for interactive terminal pasting. Validate long scripts
+before execution. Report actual results, blockers and untested scenarios.
