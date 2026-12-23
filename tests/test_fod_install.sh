@@ -148,7 +148,7 @@ grep -Fq 'DRY RUN:' <<<"$output"
 output="$(PSQL_MODE=fail PATH="$BIN:$PATH" "$ROOT/fod.install" --mode readwrite --target "$TMP/unavailable-target" --mount-dir "$TMP/unavailable-mount" --pg-host pg.example.test --pg-user foduser)"
 [[ ! -e "$TMP/unavailable-target" && ! -e "$TMP/unavailable-mount" ]]
 if PATH="$BIN:$PATH" "$ROOT/fod.install" install client --target "$TMP/remote-apply" --pg-host pg.example.test --pg-user foduser --apply >"$TMP/out" 2>&1; then exit 1; fi
-grep -Fq 'requires --pg-container as a local credential source' "$TMP/out"
+grep -Fq 'requires --pg-password-file or an explicit --pg-container' "$TMP/out"
 
 # User-supplied docs are subject to the same pinned manifest and file hashes.
 mkdir -p "$TMP/docs/installer/templates/docker"

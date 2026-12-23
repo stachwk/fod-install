@@ -38,7 +38,47 @@ A new client gets a unique mount path under `/srv/fod/mounts/fod/<project>/<sess
 
 Client target and mount paths support ASCII letters, digits, dots, underscores, hyphens and slashes. For an in-place installation, the installer uses `FOD_PG_PASSWORD` from the existing environment file and recognizes the legacy `POSTGRES_PASSWORD` key when the client key is absent.
 
-Use `--pg-host` to preview a remote PostgreSQL configuration; plans do not probe the database. To apply a client using a remote server, also provide `--pg-container` as the local source of database credentials and PostgreSQL client. Both the local container and the client's Docker network must reach the remote host. The remote server must use the same database, user, and password. The installer checks the remote schema through the local container, then the FOD client connects to `--pg-host` and `--pg-port`.
+For a local installation, use `--pg-container NAME` (default
+`fod-pg-primary-1`). The installer obtains the password from that container
+and the client connects to PostgreSQL over the existing Docker network. The
+legacy combination `--pg-container NAME --pg-host HOST` still uses the local
+container for credentials and SQL checks against the remote endpoint.
+
+For an independent client, install system `psql`, Python 3.9 or later and
+GNU `timeout` on the client host. Pass `--pg-password-file` with
+`--pg-host`, `--pg-port`, `--pg-database` and `--pg-user`. Choose exactly
+one credential source. The password file is for a new target and contains
+the PostgreSQL client role password alone, optionally followed by a single
+LF. Use an absolute path without symlinks, mode 0600 and the owner running
+the installer (root for `--apply`). The file accepts UTF-8 passwords up to
+4096 bytes. FOD 3.5 connection parameters require passwords without ASCII
+whitespace, control characters, backslashes or an initial single quote.
+Keep the schema administrator password separate.
+
+Use an existing Docker network on the client host, such as a local bridge
+with routing to the PostgreSQL endpoint. Host `psql` and the client container
+both need network access. The client role must be able to connect to the
+maintenance database `postgres` for the existence check and to the named
+FOD database. Dry-run validates the configuration and password file locally.
+Apply verifies the pinned image and runs bounded, read-only SQL checks
+before preparing the mount, configuration and units. The generated `.env`
+stores the client password with mode 0600. The independent client's systemd
+unit starts Compose and monitors the exact client container. If PostgreSQL
+is unavailable, apply fails during preflight. If it becomes unavailable
+after preflight, client startup and the existing health check report failure.
+
+```bash
+remote=(
+  install client --mode readonly --version 3.5.28
+  --target /opt/fod-stab-min-remote --mount-dir /srv/fod/mount-stab-min-remote
+  --pg-host 192.168.1.185 --pg-port 25432 --pg-database foddbname_stab_min
+  --pg-user fod_stab_min --pg-password-file /root/fod-stab-min.pgpassword
+  --network fod-stab-min-client
+)
+sudo ./fod.install "${remote[@]}" --dry-run
+sudo ./fod.install "${remote[@]}" --apply --start
+sudo ./fod.install status --target /opt/fod-stab-min-remote
+```
 
 Add `--apply` to prepare files and inactive systemd units. Add `--start` with `--apply` to enable and start the client. The installer does not create or migrate an FOD schema.
 
@@ -257,9 +297,31 @@ sudo ./fod.install init pg
 Use the same `--target`, `--pg-container`, `--network`, `--pg-database` and
 `--pg-user` values as in `install pg` if you changed any defaults. This
 command requires a healthy local container managed by this installer.
-It checks for 32 KiB PostgreSQL pages and runs the pinned client image
-with `mkfs.fod init` using 32 KiB FOD blocks. It skips an existing schema
-44 with no upgrade in progress and refuses to migrate other schemas.
+It checks for 32 KiB PostgreSQL pages and runs
+`mkfs.fod init --block-size 32768 --schema-admin-password ...` in
+`ghcr.io/stachwk/fod-client@sha256:328fafa639fbf23e887722ebce85fc9941ea2910cf969ae46b00fbd6a4c94f59`
+for version 3.5.28. It skips an existing schema 44 with no upgrade in
+progress and refuses to migrate other schemas.
+
+The two-host stabilization test initialized an empty dedicated database
+using that image. The resulting schema reported `44 / 3.5.28 / false`.
+The pinned 3.5.28 client connected to PostgreSQL, then failed to mount
+because `fod.client_sessions.request_token` was absent. For this test,
+check the fresh schema on the PostgreSQL host before attempting a mount.
+
+```bash
+docker exec -i fod-stab-min-pg18 sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d foddbname_stab_min' <<'SQL'
+BEGIN READ ONLY;
+SELECT schema_number, minimum_client_version, upgrade_in_progress FROM fod.schema_version;
+SELECT EXISTS (
+  SELECT 1 FROM information_schema.columns
+  WHERE table_schema = 'fod' AND table_name = 'client_sessions'
+    AND column_name = 'request_token'
+) AS has_request_token;
+COMMIT;
+SQL
+```
+
 
 Back up `/opt/fod-pg/schema-admin.password` securely. This file is created
 with mode 0600 under the PostgreSQL target. It is separate from the
