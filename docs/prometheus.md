@@ -153,6 +153,36 @@ It removes its own units and temporary data afterwards. Synthetic inputs do not 
 production grants, TLS, or telemetry from a live FOD mount. The supplied source checkout
 is used only for the test fixtures. No FOD client or PostgreSQL service is stopped.
 
+## Release v0.1.0 validation, 2026-12-22 to 2026-12-23
+
+The pinned release was validated on Linux amd64 with systemd, Prometheus
+2.53.3, native fod-monitor 3.5.22, a live read-only FOD 3.5.28 client,
+and PostgreSQL 18.7 (32 KiB data pages, 8 KiB WAL pages, 16 MiB WAL segments).
+
+- Public download and both SHA-256 checks passed; scripts matched the local release.
+- Exporter unit tests: 40 passed. Installer monitoring regression: 10 passed.
+- Isolated integration: three scrape targets, fresh synthetic telemetry,
+  an 8 MiB counter delta and 32 KiB PostgreSQL geometry passed.
+- Live integration: restricted non-superuser login, explicit FOD_MONITOR_DSN
+  and libpq PGHOST/PGPORT settings, three active systemd services and three
+  healthy scrape targets. Both collectors reported up=1.
+- PromQL confirmed live RO telemetry age of 2 seconds, five FOD samples
+  and six PostgreSQL samples in one minute, and zero discontinuities.
+- Cleanup removed the three test units and temporary installation, freed
+  the test ports, and preserved PostgreSQL and RO client start timestamps.
+
+The monitoring host, FOD clients and PostgreSQL may reside on different
+machines. Do not infer the database endpoint from the monitoring host or
+assume localhost. FOD_MONITOR_DSN selects the FOD monitor connection;
+standard libpq environment variables configure the separate PG collector.
+
+A transient DNS failure initially blocked the public download; the retry
+passed. The live test used a published TCP endpoint on the same physical
+host, not a separate monitoring machine. Live RW workload counter deltas,
+remote TLS qualification and physical multi-host monitoring remain outside
+this final integration test. Client recovery after suspend is a separate
+stabilization task. These results do not establish production qualification.
+
 ## Historical compatibility results, 2026-12-20 (previous pin)
 
 These results describe the superseded `0c2b384` revision, not the current release.
