@@ -36,3 +36,7 @@ to Codex. Coordinate multi-host tests from one controller over SSH, with
 explicit endpoints and isolated test resources. Do not use `set -e` in
 commands intended for interactive terminal pasting. Validate long scripts
 before execution. Report actual results, blockers and untested scenarios.
+
+## Living dependency graph
+
+Maintain a versioned dependency graph appropriate to this repository. Before changing code, inspect affected callers, callees, shared state, external interfaces, transactions and lock ordering where applicable. Update affected nodes, edges and validation evidence in the same change; record the source revision and distinguish VERIFIED_CODE, VERIFIED_TEST, UNVERIFIED, FAILED and STALE. Review the complete parent-to-commit diff and graph impact after committing. Keep cross-repository interfaces explicit. Use docs/architecture/function-graph/ or an existing equivalent; initialize unknown areas as unverified, never invent edges. Respect existing versioning, validation, privacy and publication rules; public repositories must not expose private implementation details. The graph does not replace tests. If local evidence or graph synchronization is unavailable, report it explicitly.
