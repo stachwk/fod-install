@@ -31,8 +31,7 @@ before testing. Do not weaken authorization policies to make tests pass.
 
 ## Verification workflow
 
-Inspect repositories directly using available repository tools; do not delegate
-to Codex. Coordinate multi-host tests from one controller over SSH, with
+Inspect repositories directly using available repository tools. Coordinate multi-host tests from one controller over SSH, with
 explicit endpoints and isolated test resources. Do not use `set -e` in
 commands intended for interactive terminal pasting. Validate long scripts
 before execution. Report actual results, blockers and untested scenarios.
@@ -40,3 +39,7 @@ before execution. Report actual results, blockers and untested scenarios.
 ## Living dependency graph
 
 Maintain a versioned dependency graph appropriate to this repository. Before changing code, inspect affected callers, callees, shared state, external interfaces, transactions and lock ordering where applicable. Update affected nodes, edges and validation evidence in the same change; record the source revision and distinguish VERIFIED_CODE, VERIFIED_TEST, UNVERIFIED, FAILED and STALE. Review the complete parent-to-commit diff and graph impact after committing. Keep cross-repository interfaces explicit. Use docs/architecture/function-graph/ or an existing equivalent; initialize unknown areas as unverified, never invent edges. Respect existing versioning, validation, privacy and publication rules; public repositories must not expose private implementation details. The graph does not replace tests. If local evidence or graph synchronization is unavailable, report it explicitly.
+
+## GitHub-first implementation
+
+Implement code, documentation and dependency-graph changes, create commits and publish them directly in GitHub using available repository tools. Reserve laptops for synchronization, builds and validation. Prepare a Codex goal only when explicitly requested by the user. If direct repository writes are unavailable, report the blocker instead of delegating implementation to a laptop. Preserve existing branch, versioning and verification policies. Review the complete parent-to-commit diff after every commit.
